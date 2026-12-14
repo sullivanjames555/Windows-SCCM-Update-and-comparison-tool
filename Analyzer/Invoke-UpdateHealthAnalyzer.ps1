@@ -29,8 +29,13 @@
     Run as an account that can open the SCCM console (Read-only Analyst is enough); the query
     uses WMI over DCOM like the console. Leave it out to skip the SCCM-side checks.
 
+    With several sites, list one SMS Provider per site (or just the CAS, which sees the whole
+    hierarchy): -SiteServer CM01, CM02, CM03. Each PC is compared with the site it reports to
+    (its site code from the collector), and the SCCM server health checks cover every site.
+
 .PARAMETER SiteCode
-    Three-character site code, e.g. ABC. Only needed if auto-detection from -SiteServer fails.
+    Three-character site code, e.g. ABC. Only needed if auto-detection from -SiteServer fails
+    (only used when one -SiteServer is given).
 
 .PARAMETER SccmConnection
     How to reach the SMS Provider. Auto (default) tries, in order:
@@ -56,6 +61,27 @@
 
 .PARAMETER WsusSsl
     Connect to WSUS over HTTPS (use with -WsusPort 8531).
+
+.PARAMETER SkipSiteHealth
+    Don't check the SCCM servers themselves. By default, with -SiteServer, the analyzer also
+    checks the infrastructure every PC depends on, across all sites it can see:
+      - site status, component status (Critical/Warning) and site system status (incl. disk)
+      - software update point sync: last success, last error, upstream
+      - distribution point content that failed or is retrying
+      - error status messages (DCOM/WinRM connections) with their details
+      - the server logs over the admin shares (wsyncmgr, WCM, WSUSCtrl, distmgr, PkgXferMgr,
+        policypv, hman, sitecomp, smsdbmon, rcmctrl, smsexec on site servers; WSUSCtrl and WSUS
+        SoftwareDistribution.log on SUPs; mpcontrol, MP_Location, MP_GetPolicy,
+        MP_RegistrationManager on MPs; smsdpprov on DPs), matched against known failure patterns
+    Results go to SccmInfrastructure.html/.json in -OutputPath; problems that affect a PC (its
+    site, SUP or MP) also appear in that PC's report and diagnosis.
+
+.PARAMETER SiteHealthDays
+    How many days of status messages and server log errors to look at (default 7).
+
+.PARAMETER NoServerLogs
+    Don't read the server logs over the admin shares (\\server\SMS_<site>\Logs, \\server\c$\...).
+    Reading them needs local admin rights on the site systems and TCP 445.
 
 .PARAMETER OutputPath
     Where reports are written. Default: .\UpdateHealthReports under the current folder.
@@ -96,6 +122,16 @@
     Also looks the device up in WSUS on the SUP over HTTPS.
 
 .EXAMPLE
+    .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -SiteServer CM01, CM02 -Open
+
+    No PCs: just checks the SCCM servers of both sites and opens SccmInfrastructure.html.
+
+.EXAMPLE
+    .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -InputPath \\fileserver\it\UpdateHealth -SiteServer CM01, CM02, CM03 -SiteHealthDays 14
+
+    Several sites: each PC is compared with its own site; server checks cover all three sites.
+
+.EXAMPLE
     .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -InputPath C:\Bundles\PC123.zip
 
     No SCCM access: Microsoft comparison and collected-log checks only.
@@ -106,13 +142,13 @@
     On a PC with no internet, using Microsoft data cached by an earlier online run.
 
 .NOTES
-    UpdateHealthKit 1.1.0
+    UpdateHealthKit 1.3.0
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true, Position = 0)][string[]]$InputPath,
+    [Parameter(Position = 0)][string[]]$InputPath,
     [string]$OutputPath,
-    [string]$SiteServer,
+    [string[]]$SiteServer,
     [string]$SiteCode,
     [ValidateSet('Auto', 'DCOM', 'WinRM', 'AdminService')][string]$SccmConnection = 'Auto',
     [System.Management.Automation.PSCredential]$Credential,
@@ -125,13 +161,18 @@ param(
     [ValidateRange(0, 8760)][int]$CacheHours = 12,
     [switch]$Open,
     [switch]$NoGui,
+    [switch]$SkipSiteHealth,
+    [ValidateRange(1, 90)][int]$SiteHealthDays = 7,
+    [switch]$NoServerLogs,
+    # Test hook used by CI: site health data from a file instead of live SMS Providers.
+    [Parameter(DontShow = $true)][string]$SiteHealthTestData,
     # Test hook used by CI: show the window, click through every system, close after N seconds.
     [Parameter(DontShow = $true)][int]$GuiTestSeconds = 0
 )
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$AnalyzerVersion = '1.2.0'
+$AnalyzerVersion = '1.3.0'
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $Win11Url = 'https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information'
 $Win10Url = 'https://learn.microsoft.com/en-us/windows/release-health/release-information'
@@ -794,12 +835,13 @@ function ConvertTo-ODataQuery([string]$Wql) {
         $unq = { param([string]$q) ($q -replace "\\'", "''") -replace '\\\\', '\' }
         $f = $m.Groups['where'].Value
         $f = [regex]::Replace($f, "(\w+)\s+LIKE\s+'%((?:\\'|[^'])*)%'", { param($mm) "contains($($mm.Groups[1].Value),'" + (& $unq $mm.Groups[2].Value) + "')" }, 'IgnoreCase')
-        $f = [regex]::Replace($f, "(\w+)\s*=\s*('(?:\\'|[^'])*'|-?\d+|true|false)", {
+        $ops = @{ '=' = 'eq'; '<>' = 'ne'; '!=' = 'ne'; '>=' = 'ge'; '<=' = 'le'; '>' = 'gt'; '<' = 'lt' }
+        $f = [regex]::Replace($f, "(\w+)\s*(<>|!=|>=|<=|=|>|<)\s*('(?:\\'|[^'])*'|-?\d+|true|false)", {
                 param($mm)
-                $v = $mm.Groups[2].Value
+                $v = $mm.Groups[3].Value
                 if ($v.StartsWith("'")) { $v = "'" + (& $unq $v.Substring(1, $v.Length - 2)) + "'" }
                 elseif ($v -match '^(true|false)$') { $v = $v.ToLowerInvariant() }
-                "$($mm.Groups[1].Value) eq $v"
+                "$($mm.Groups[1].Value) $($ops[$mm.Groups[2].Value]) $v"
             }, 'IgnoreCase')
         $f = [regex]::Replace($f, '\s+OR\s+', ' or ', 'IgnoreCase')
         $f = [regex]::Replace($f, '\s+AND\s+', ' and ', 'IgnoreCase')
@@ -964,6 +1006,442 @@ function Connect-SmsProvider([string]$Server, [string]$Code, [string]$Mode, $Cre
     }
     $script:Sms.Error = (($script:Sms.Attempts) -join ' | ') + " || Port check from this PC to ${Server}: $ports"
 }
+
+#region SCCM infrastructure health (site servers, SUPs, MPs, DPs) ------------------------
+
+# Every -SiteServer connection; $script:Sms points at the one in use.
+$script:SmsList = New-Object System.Collections.Generic.List[object]
+$script:Infra = $null
+
+function Select-SmsForHost([string]$HostSiteCode) {
+    # Picks the connection that knows the host's site: same site code, then a provider whose
+    # hierarchy lists that site (CAS or parent primary), then the first one that connected.
+    $ok = @($script:SmsList | Where-Object { $_.Connected })
+    if ($HostSiteCode) {
+        $m = @($ok | Where-Object { $_.SiteCode -eq $HostSiteCode }) | Select-Object -First 1
+        if ($m) { return $m }
+        $m = @($ok | Where-Object { @($_.HierarchySites) -contains $HostSiteCode }) | Select-Object -First 1
+        if ($m) { return $m }
+    }
+    if ($ok.Count) { return $ok[0] }
+    if ($script:SmsList.Count) { return $script:SmsList[0] }
+    return $null
+}
+
+function ConvertTo-RawRow($o, [string[]]$Props, [string[]]$DateProps) {
+    $h = [ordered]@{}
+    foreach ($p in $Props) {
+        if ($DateProps -contains $p) { $d = Get-SmsDate $o $p $true; $h[$p] = $(if ($d) { $d.ToString('o', $Inv) } else { $null }); continue }
+        $v = Get-SmsProp $o $p
+        if ($null -eq $v) { $h[$p] = $null }
+        elseif ($v -is [array]) { $h[$p] = @($v | ForEach-Object { [Convert]::ToString($_, $Inv) }) }
+        else { $h[$p] = [Convert]::ToString($v, $Inv) }
+    }
+    return $h
+}
+
+function Get-ShortHost([string]$s) {
+    # \\SERVER.corp\..., ["Display=\\SUP01\"]MSWNET:..., http://SUP01:8530 or SUP01.corp -> SUP01
+    if (-not $s) { return $null }
+    $m = [regex]::Match($s, '\\\\([^\\"\]\s]+)')
+    if ($m.Success) { $s = $m.Groups[1].Value }
+    else { $m = [regex]::Match($s, '^[a-z]+://([^/:]+)', 'IgnoreCase'); if ($m.Success) { $s = $m.Groups[1].Value } }
+    return ($s.Split('.')[0]).ToUpperInvariant()
+}
+
+# Site server logs use "message $$<Component><MM-dd-yyyy HH:mm:ss.fff+tz><thread=...>"; MP/DP logs use
+# the client CMTrace format; WSUS SoftwareDistribution.log is "yyyy-MM-dd HH:mm:ss.fff UTC Level Comp Message".
+$SrvLogRegex = New-Object System.Text.RegularExpressions.Regex('(?s)(?<msg>.*?)\$\$<(?<comp>[^>]*)><(?<dt>\d{2}-\d{2}-\d{4} \d{2}:\d{2}:\d{2})(?:\.\d+)?(?<tz>[+-]\d+)?><thread=[^>]*>\r?\n?', 'Compiled')
+$SrvCmRegex = New-Object System.Text.RegularExpressions.Regex('<!\[LOG\[(?<msg>[\s\S]*?)\]LOG\]!><time="(?<time>\d{1,2}:\d{2}:\d{2})[^"]*" date="(?<date>\d{1,2}-\d{1,2}-\d{4})" component="(?<comp>[^"]*)"[^>]*?type="(?<type>\d)"', 'Compiled')
+$SrvWsusRegex = New-Object System.Text.RegularExpressions.Regex('(?m)^(?<dt>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\s+UTC\s+(?<lvl>\w+)\s+(?<comp>\S+)\s+(?<msg>[^\r\n]*)', 'Compiled')
+$SrvErrRegex = '(?i)\b(error|errors|failed|failure|fails|exception|cannot|can''t|unable to|timed out|timeout expired|access is denied|denied)\b|0x8[0-9a-f]{7}'
+$SrvBenignRegex = '(?i)\b(no errors?|0 errors?|errors?\s*[:=]\s*0|failed\s*[:=]\s*0|0 failed|without errors?|error\s*=\s*0x0+|no failures?|error code 0\b|completed successfully)\b'
+
+function ConvertFrom-ServerLogText([string]$Text, $Since) {
+    # Returns the error (E) and warning (W) entries at or after $Since as objects: Time, Sev, Comp, Msg.
+    $out = New-Object System.Collections.Generic.List[object]
+    if (-not $Text) { return ,$out }
+    $add = {
+        param($t, [string]$sev, [string]$comp, [string]$msg)
+        if ($sev -ne 'E' -and $sev -ne 'W') { return }
+        if ($Since -and $t -and $t -lt $Since) { return }
+        $out.Add([pscustomobject]@{ Time = $t; Sev = $sev; Comp = $comp; Msg = ($msg -replace '\s+', ' ').Trim() })
+    }
+    if ($Text.Contains('<![LOG[')) {
+        foreach ($m in $SrvCmRegex.Matches($Text)) {
+            $t = $null; try { $t = [datetime]::ParseExact($m.Groups['date'].Value + ' ' + $m.Groups['time'].Value, 'M-d-yyyy H:mm:ss', $Inv) } catch { }
+            $sev = switch ($m.Groups['type'].Value) { '3' { 'E' } '2' { 'W' } default { 'I' } }
+            & $add $t $sev $m.Groups['comp'].Value $m.Groups['msg'].Value
+        }
+    }
+    elseif ($Text.Contains('$$<')) {
+        foreach ($m in $SrvLogRegex.Matches($Text)) {
+            $msg = $m.Groups['msg'].Value
+            $t = $null; try { $t = [datetime]::ParseExact($m.Groups['dt'].Value, 'MM-dd-yyyy HH:mm:ss', $Inv) } catch { }
+            $sm = [regex]::Match($msg, 'STATMSG:.*?\bSEV=(?<s>[EWI])\b')
+            if ($sm.Success) { $sev = $sm.Groups['s'].Value }
+            else {
+                $clean = [regex]::Replace($msg, $SrvBenignRegex, '')
+                $sev = $(if ($clean -match $SrvErrRegex) { 'E' } elseif ($msg -match '(?i)\bwarning\b|\bretry(ing)?\b') { 'W' } else { 'I' })
+            }
+            & $add $t $sev $m.Groups['comp'].Value $msg
+        }
+    }
+    else {
+        foreach ($m in $SrvWsusRegex.Matches($Text)) {
+            $t = $null; try { $t = [datetime]::SpecifyKind([datetime]::ParseExact($m.Groups['dt'].Value, 'yyyy-MM-dd HH:mm:ss', $Inv), [DateTimeKind]::Utc).ToLocalTime() } catch { }
+            $sev = switch -Regex ($m.Groups['lvl'].Value) { '^(Error|Fatal|Critical)$' { 'E' } '^Warning$' { 'W' } default { 'I' } }
+            & $add $t $sev $m.Groups['comp'].Value $m.Groups['msg'].Value
+        }
+    }
+    return ,$out
+}
+
+function Get-NormalizedMessage([string]$Msg) {
+    # Groups the same message with different IDs, counts and times.
+    $s = [regex]::Replace($Msg, '\{?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}?', '{GUID}')
+    $s = [regex]::Replace($s, '\b(TIME|ISTR\d|IPRP\d|IVAL\d|MACHINE|PID|TID|GMTDATE|AVAL\d)=("[^"]*"|\S+)', '')
+    $s = [regex]::Replace($s, '\b\d{3,}\b', '#')
+    $s = ($s -replace '\s+', ' ').Trim()
+    if ($s.Length -gt 220) { $s = $s.Substring(0, 220) + '...' }
+    return $s
+}
+
+$ServerSignatures = @(
+    @{ Id = 'WSUS_DOWN'; Severity = 'Critical'; Title = "SCCM can't reach WSUS on the software update point"
+       Match = 'HTTP status 503|\(503\)|Failed to connect to (the )?WSUS|unable to connect to (the )?WSUS|WSUS server .*not (available|responding)|WSUS (service|server) is (stopped|not running)'
+       Fix = 'On the SUP: start the IIS application pool WsusPool; raise its Private Memory Limit (0 or at least 8 GB) and Queue Length (2000) so it stops crashing; restart the WSUS Service. While WSUS is down every client scan fails (0x8024401C / 0x80244022 / 0x8024401F).' }
+    @{ Id = 'SUP_SYNC'; Severity = 'High'; Title = 'Software update synchronization is failing'
+       Match = 'Sync failed|Synchronization failed|STATMSG: ID=6703\b|sync.*did not complete'
+       Fix = 'Read the error in wsyncmgr.log on the site server. Check the SUP can reach its upstream (Microsoft Update or the parent site''s SUP) through the proxy set on the SUP role, and that a manual sync works in the WSUS console. Until sync works, new updates never appear for deployment.' }
+    @{ Id = 'WSUS_CONFIG'; Severity = 'High'; Title = "WSUS Configuration Manager can't configure WSUS"
+       Match = 'Remote configuration failed on WSUS|Failed to set WSUS|WSUS configuration failed|Failed to configure (the )?WSUS|Failed to (get|set) .*(WSUS|update) (server|configuration)'
+       Fix = 'See WCM.log and WSUSCtrl.log. The site server computer account must be a local administrator on the SUP, the WSUS administration console must be installed on the site server, and TCP 8530/8531 must be open to the SUP.' }
+    @{ Id = 'WSUS_DB'; Severity = 'High'; Title = 'The WSUS database (SUSDB) is timing out'
+       Match = 'SqlException|Timeout expired|SUSDB|deadlock(ed)?|Execution Timeout'
+       Logs = 'SoftwareDistribution|WCM|WSUSCtrl|wsyncmgr'
+       Fix = 'Run WSUS maintenance: re-index SUSDB, decline superseded and expired updates, and run the WSUS cleanup (or enable the WSUS maintenance options in the Software Update Point component properties). An overgrown SUSDB makes scans and syncs time out.' }
+    @{ Id = 'SITE_SQL'; Severity = 'Critical'; Title = 'The site has SQL Server errors'
+       Match = '\*\*\* \[[0-9A-Z]{5}\]|SQL Server error|Login failed for user|Unable to connect to (the )?SQL|Failed to (connect to|open) .*database|SQL Server .*not (available|responding)'
+       Logs = '^(?!SoftwareDistribution)'
+       Fix = 'Check the SQL Server service and connectivity from the site server, free space on the SQL data/log drives, and smsdbmon.log / smsexec.log for the failing query.' }
+    @{ Id = 'MP'; Severity = 'Critical'; Title = 'A management point is not responding'
+       Match = 'MP Control Manager detected|Http test request failed|HttpSendRequestSync failed|STATMSG: ID=5436\b|management point is not responding|MP .*is not responding'
+       Fix = 'On the MP: check IIS (Default Web Site, the SMS_MP application and the CCM_Server application pools), mpcontrol.log, and the HTTPS certificate if it uses HTTPS. While the MP is down clients get no policy and can''t report.' }
+    @{ Id = 'DISK'; Severity = 'High'; Title = 'A site system is out of disk space'
+       Match = 'not enough (disk )?space|insufficient (disk )?space|disk is full|There is not enough space|0x80070070'
+       Fix = 'Free space on the affected drive (content library, WsusContent, SUSDB, inboxes, logs).' }
+    @{ Id = 'CONTENT'; Severity = 'Medium'; Title = 'Content distribution to distribution points is failing'
+       Match = 'Failed to (copy|distribute|add|update|create|process|send)|Cannot (copy|distribute)|Error occurred while|Package .* failed|STATMSG: ID=23(02|48)\b|.'
+       Logs = 'distmgr|PkgXferMgr|smsdpprov'
+       Fix = 'See distmgr.log / PkgXferMgr.log on the site server and smsdpprov.log on the DP. Redistribute the failing content (Monitoring > Distribution Status), check DP disk space and that the site server account is a local administrator on the DP.' }
+    @{ Id = 'REG'; Severity = 'Medium'; Title = 'Client registration errors on a management point'
+       Match = '.'; Logs = 'MP_RegistrationManager'
+       Fix = 'See MP_RegistrationManager.log: usually certificate/PKI problems, duplicate hardware IDs or clients waiting for approval.' }
+    @{ Id = 'POLICY'; Severity = 'Medium'; Title = 'Policy processing errors'
+       Match = '.'; Logs = 'policypv|MP_GetPolicy|MP_Policy'
+       Fix = 'See policypv.log on the site server and MP_GetPolicy.log on the MP. Large collection or deployment changes can back policy up; clients then don''t receive new deployments.' }
+    @{ Id = 'REPL'; Severity = 'High'; Title = 'Database replication errors between sites'
+       Match = '.'; Logs = 'rcmctrl'
+       Fix = 'Check Monitoring > Database Replication and rcmctrl.log; verify the SQL Service Broker port (4022) between the site database servers and that the link is not degraded.' }
+    @{ Id = 'ACCESS'; Severity = 'Medium'; Title = 'Access denied between site systems'
+       Match = 'Access is denied|0x80070005'
+       Fix = 'The site server computer account needs local administrator rights on remote site systems (SUP, DP, MP) and access to the content shares.' }
+    @{ Id = 'CERT'; Severity = 'High'; Title = 'Certificate errors on a site system'
+       Match = 'certificate.*(expired|not valid|invalid|revoked|failed|untrusted)|\bCRL\b|SSL|TLS.*fail|0x800B01'
+       Fix = 'Check the IIS / WSUS / MP certificates on the listed server: expiry, subject name, and that the chain and CRL are reachable.' }
+)
+
+function Get-ServerSignatureHits($Entries, [string]$LogName) {
+    # Returns one hit per signature: Id, Count, Last, Sample.
+    $hits = @{}
+    foreach ($e in $Entries) {
+        if ($e.Sev -ne 'E') { continue }
+        foreach ($sig in $ServerSignatures) {
+            if ($sig.Logs -and $LogName -notmatch $sig.Logs) { continue }
+            if ($e.Msg -notmatch $sig.Match) { continue }
+            if (-not $hits.ContainsKey($sig.Id)) { $hits[$sig.Id] = [pscustomobject]@{ Id = $sig.Id; Count = 0; Last = $null; Sample = $null } }
+            $h = $hits[$sig.Id]; $h.Count++
+            if (-not $h.Last -or ($e.Time -and $e.Time -ge $h.Last)) { $h.Last = $e.Time; $h.Sample = $e.Msg }
+            break   # first (most specific) signature wins
+        }
+    }
+    return @($hits.Values)
+}
+
+function Read-ServerLogTail([string]$Path, [int]$MaxBytes = 4194304) {
+    $fs = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $start = [math]::Max([long]0, $fs.Length - $MaxBytes)
+        $fs.Position = $start
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::Default, $true)
+        $t = $sr.ReadToEnd()
+        if ($start -gt 0) { $nl = $t.IndexOf("`n"); if ($nl -ge 0) { $t = $t.Substring($nl + 1) } }
+        return $t
+    }
+    finally { $fs.Dispose() }
+}
+
+# Logs to read per role. {SC} is the site code. The first folder where a log exists is used.
+$ServerLogPlan = @(
+    @{ Role = 'SMS Site Server'; Dirs = @('\\{S}\SMS_{SC}\Logs', '\\{S}\c$\Program Files\Microsoft Configuration Manager\Logs', '\\{S}\d$\Program Files\Microsoft Configuration Manager\Logs', '\\{S}\e$\Program Files\Microsoft Configuration Manager\Logs')
+       Logs = @('wsyncmgr.log', 'WCM.log', 'WSUSCtrl.log', 'distmgr.log', 'PkgXferMgr.log', 'policypv.log', 'hman.log', 'sitecomp.log', 'smsdbmon.log', 'rcmctrl.log', 'smsexec.log') }
+    @{ Role = 'SMS Software Update Point'; Dirs = @('\\{S}\c$\SMS\Logs', '\\{S}\d$\SMS\Logs', '\\{S}\e$\SMS\Logs', '\\{S}\SMS_{SC}\Logs', '\\{S}\c$\Program Files\Microsoft Configuration Manager\Logs')
+       Logs = @('WSUSCtrl.log', 'SUPSetup.log') }
+    @{ Role = 'SMS Software Update Point'; Dirs = @('\\{S}\c$\Program Files\Update Services\LogFiles', '\\{S}\d$\Program Files\Update Services\LogFiles', '\\{S}\e$\Program Files\Update Services\LogFiles')
+       Logs = @('SoftwareDistribution.log') }
+    @{ Role = 'SMS Management Point'; Dirs = @('\\{S}\c$\Program Files\SMS_CCM\Logs', '\\{S}\c$\SMS_CCM\Logs', '\\{S}\d$\SMS_CCM\Logs', '\\{S}\e$\SMS_CCM\Logs')
+       Logs = @('mpcontrol.log', 'MP_Location.log', 'MP_GetPolicy.log', 'MP_RegistrationManager.log') }
+    @{ Role = 'SMS Distribution Point'; Dirs = @('\\{S}\SMS_DP$\sms\logs', '\\{S}\c$\SMS_DP$\sms\logs', '\\{S}\d$\SMS_DP$\sms\logs', '\\{S}\e$\SMS_DP$\sms\logs')
+       Logs = @('smsdpprov.log') }
+)
+
+function Get-SiteHealthRaw([int]$Days, [bool]$ReadLogs) {
+    # Everything read from the SMS Providers and the server logs, as plain data (same shape the CI test feeds in).
+    $raw = [ordered]@{
+        Generated = (Get-Date).ToString('o', $Inv); Days = $Days
+        Connections = (New-Object System.Collections.ArrayList); Sites = (New-Object System.Collections.ArrayList); Roles = (New-Object System.Collections.ArrayList)
+        Components = (New-Object System.Collections.ArrayList); SiteSystems = (New-Object System.Collections.ArrayList); SupSync = (New-Object System.Collections.ArrayList)
+        DpContent = (New-Object System.Collections.ArrayList); StatusMessages = (New-Object System.Collections.ArrayList); Logs = (New-Object System.Collections.ArrayList)
+        Errors = (New-Object System.Collections.ArrayList)
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $since = (Get-Date).AddDays(-$Days)
+    foreach ($conn in $script:SmsList) {
+        [void]$raw.Connections.Add([ordered]@{ Server = $conn.Server; Mode = $conn.Mode; Connected = $conn.Connected; SiteCode = $conn.SiteCode; Error = $conn.Error })
+        if (-not $conn.Connected) { continue }
+        $script:Sms = $conn
+        $pull = {
+            param([string]$Bucket, [string]$Wql, [string[]]$Props, [string[]]$Dates)
+            try {
+                foreach ($o in (Invoke-SmsQuery $Wql)) {
+                    $row = ConvertTo-RawRow $o $Props $Dates
+                    $key = $Bucket + '|' + (@($row.Values | ForEach-Object { [string]$_ }) -join '|')
+                    if ($seen.Add($key)) { [void]$raw[$Bucket].Add($row) }
+                }
+            }
+            catch { [void]$raw.Errors.Add("$($conn.Server) ${Bucket}: " + (($_.Exception.Message -replace '\s+', ' ').Trim())) }
+        }
+        Write-Host "  $($conn.Server): sites, roles, component and site system status, SUP sync, DP content..."
+        & $pull 'Sites' 'SELECT * FROM SMS_Site' @('SiteCode', 'SiteName', 'ServerName', 'Type', 'Version', 'BuildNumber', 'Status', 'ReportingSiteCode') @()
+        $conn.HierarchySites = @($raw.Sites | ForEach-Object { $_.SiteCode })
+        & $pull 'Roles' 'SELECT RoleName, ServerName, SiteCode FROM SMS_SystemResourceList' @('RoleName', 'ServerName', 'SiteCode') @()
+        & $pull 'Components' "SELECT * FROM SMS_ComponentSummarizer WHERE TallyInterval = '0001128000100008'" @('SiteCode', 'MachineName', 'ComponentName', 'Status', 'State', 'Errors', 'Warnings', 'Infos') @()
+        & $pull 'SiteSystems' 'SELECT * FROM SMS_SiteSystemSummarizer' @('SiteCode', 'SiteSystem', 'Role', 'Status', 'BytesTotal', 'BytesFree', 'PercentFree') @()
+        & $pull 'SupSync' 'SELECT * FROM SMS_SUPSyncStatus' @('SiteCode', 'WSUSServerName', 'WSUSSourceServer', 'SyncCatalogVersion', 'LastSuccessfulSyncTime', 'LastSyncState', 'LastSyncStateTime', 'LastSyncErrorCode', 'ReplicationLinkStatus') @('LastSuccessfulSyncTime', 'LastSyncStateTime')
+        & $pull 'DpContent' 'SELECT PackageID, ServerNALPath, SiteCode, State FROM SMS_PackageStatusDistPointsSummarizer WHERE State <> 0' @('PackageID', 'ServerNALPath', 'SiteCode', 'State') @()
+        if ($conn.Mode -ne 'AdminService') {
+            # Error status messages in the window, grouped; text comes from the insertion strings.
+            Write-Host "  $($conn.Server): error status messages (last $Days days)..."
+            try {
+                $wmiSince = $since.ToUniversalTime().ToString('yyyyMMddHHmmss', $Inv) + '.000000+000'
+                $groups = @{}
+                foreach ($o in (Invoke-SmsQuery "SELECT RecordID, MessageID, Component, MachineName, SiteCode, Time FROM SMS_StatusMessage WHERE Severity = -1073741824 AND Time >= '$wmiSince'")) {
+                    $k = (Get-SmsStr $o 'SiteCode') + '|' + (Get-SmsStr $o 'MachineName') + '|' + (Get-SmsStr $o 'Component') + '|' + (Get-SmsStr $o 'MessageID')
+                    $t = Get-SmsDate $o 'Time' $true
+                    if (-not $groups.ContainsKey($k)) { $groups[$k] = [ordered]@{ SiteCode = (Get-SmsStr $o 'SiteCode'); MachineName = (Get-SmsStr $o 'MachineName'); Component = (Get-SmsStr $o 'Component'); MessageID = (Get-SmsStr $o 'MessageID'); Count = 0; First = $t; Last = $t; RecordID = (Get-SmsStr $o 'RecordID'); Strings = @() } }
+                    $g = $groups[$k]; $g.Count++
+                    if ($t -and (-not $g.First -or $t -lt $g.First)) { $g.First = $t }
+                    if ($t -and (-not $g.Last -or $t -gt $g.Last)) { $g.Last = $t; $g.RecordID = (Get-SmsStr $o 'RecordID') }
+                }
+                foreach ($g in (@($groups.Values) | Sort-Object { $_.Count } -Descending | Select-Object -First 60)) {
+                    try { $g.Strings = @(Invoke-SmsQuery "SELECT InsStrIndex, InsStrValue FROM SMS_StatMsgInsStrings WHERE RecordID = $($g.RecordID)" | Sort-Object { [int](Get-SmsStr $_ 'InsStrIndex') } | ForEach-Object { Get-SmsStr $_ 'InsStrValue' } | Where-Object { $_ }) } catch { }
+                    $g.First = $(if ($g.First) { $g.First.ToString('o', $Inv) } else { $null }); $g.Last = $(if ($g.Last) { $g.Last.ToString('o', $Inv) } else { $null })
+                    $key = 'StatusMessages|' + $g.SiteCode + '|' + $g.MachineName + '|' + $g.Component + '|' + $g.MessageID
+                    if ($seen.Add($key)) { [void]$raw.StatusMessages.Add($g) }
+                }
+            }
+            catch { [void]$raw.Errors.Add("$($conn.Server) StatusMessages: " + (($_.Exception.Message -replace '\s+', ' ').Trim())) }
+        }
+        else { [void]$raw.Errors.Add("$($conn.Server): error status messages are only read over DCOM or WinRM (component status and the server logs cover the same components).") }
+    }
+
+    if ($ReadLogs) {
+        $servers = [ordered]@{}
+        foreach ($r in $raw.Roles) {
+            $n = [string]$r.ServerName; if (-not $n) { continue }
+            if (-not $servers.Contains($n)) { $servers[$n] = @{ Roles = (New-Object System.Collections.Generic.List[string]); Sites = (New-Object System.Collections.Generic.List[string]) } }
+            if (-not $servers[$n].Roles.Contains([string]$r.RoleName)) { $servers[$n].Roles.Add([string]$r.RoleName) }
+            if ($r.SiteCode -and -not $servers[$n].Sites.Contains([string]$r.SiteCode)) { $servers[$n].Sites.Add([string]$r.SiteCode) }
+        }
+        foreach ($srv in $servers.Keys) {
+            $info = $servers[$srv]
+            $plans = @($ServerLogPlan | Where-Object { $info.Roles.Contains($_.Role) })
+            if ($plans.Count -eq 0) { continue }
+            Write-Host "  ${srv}: reading logs ($((@($plans | ForEach-Object { $_.Logs }) | Select-Object -Unique) -join ', '))..."
+            if (-not (Test-TcpPort $srv 445 3000)) {
+                [void]$raw.Logs.Add([ordered]@{ Server = $srv; Roles = @($info.Roles); Log = '(all)'; Path = "\\$srv"; Error = 'SMB (TCP 445) not reachable from this PC'; Entries = @() }); continue
+            }
+            $done = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            foreach ($plan in $plans) {
+                $dirs = New-Object System.Collections.Generic.List[string]
+                foreach ($d in $plan.Dirs) {
+                    if ($d.Contains('{SC}')) { foreach ($sc in $info.Sites) { $dirs.Add($d.Replace('{S}', $srv).Replace('{SC}', $sc)) } }
+                    else { $dirs.Add($d.Replace('{S}', $srv)) }
+                }
+                foreach ($log in $plan.Logs) {
+                    if (-not $done.Add($log)) { continue }
+                    $path = $null
+                    foreach ($d in $dirs) { $cand = Join-Path $d $log; if (Test-Path -LiteralPath $cand -PathType Leaf -ErrorAction SilentlyContinue) { $path = $cand; break } }
+                    if (-not $path) { [void]$raw.Logs.Add([ordered]@{ Server = $srv; Roles = @($info.Roles); Log = $log; Path = $null; Error = 'not found (or no access) in: ' + ($dirs -join '; '); Entries = @() }); continue }
+                    try {
+                        $entries = ConvertFrom-ServerLogText (Read-ServerLogTail $path) $since
+                        [void]$raw.Logs.Add([ordered]@{ Server = $srv; Roles = @($info.Roles); Log = $log; Path = $path; Error = $null
+                                Entries = @($entries | Select-Object -Last 3000 | ForEach-Object { [ordered]@{ Time = $(if ($_.Time) { $_.Time.ToString('o', $Inv) } else { $null }); Sev = $_.Sev; Comp = $_.Comp; Msg = (Short $_.Msg 600) } }) })
+                    }
+                    catch { [void]$raw.Logs.Add([ordered]@{ Server = $srv; Roles = @($info.Roles); Log = $log; Path = $path; Error = (($_.Exception.Message -replace '\s+', ' ').Trim()); Entries = @() }) }
+                }
+            }
+        }
+    }
+    return $raw
+}
+
+$SiteTypeNames = @{ '1' = 'Secondary'; '2' = 'Primary'; '4' = 'Central administration site' }
+$SiteStatusNames = @{ '1' = 'Active'; '2' = 'Pending'; '3' = 'Failed'; '4' = 'Deleted'; '5' = 'Upgrading' }
+$DpStateNames = @{ '1' = 'Install pending'; '2' = 'Install retrying'; '3' = 'Install failed'; '4' = 'Removal pending'; '5' = 'Removal retrying'; '6' = 'Removal failed'; '7' = 'Content updating'; '8' = 'Content monitoring' }
+$StatusMessageNames = @{ '6703' = 'WSUS synchronization failed'; '5436' = 'Management point not responding to HTTP requests' }
+
+function Invoke-SiteHealthAnalysis($Raw) {
+    $I = [pscustomobject]@{
+        Generated = (ConvertTo-DateValue (js $Raw 'Generated')); Days = (ji $Raw 'Days')
+        Findings = (New-Object System.Collections.ArrayList); Connections = (ja $Raw 'Connections'); Sites = (ja $Raw 'Sites'); Servers = [ordered]@{}
+        Components = (New-Object System.Collections.ArrayList); SiteSystems = (New-Object System.Collections.ArrayList); SupSync = (New-Object System.Collections.ArrayList)
+        DpContent = (New-Object System.Collections.ArrayList); StatusMessages = (ja $Raw 'StatusMessages'); LogGroups = (New-Object System.Collections.ArrayList)
+        LogSources = (New-Object System.Collections.ArrayList); Errors = (ja $Raw 'Errors')
+    }
+    $now = Get-Date
+    $addF = {
+        param([string]$Sev, [string]$Site, [string]$Server, [string]$Title, [string]$Detail, [string]$Fix, [string]$Id)
+        [void]$I.Findings.Add([pscustomobject]@{ Severity = $Sev; SiteCode = $Site; Server = (Get-ShortHost $Server); ServerName = $Server; Title = $Title; Detail = $Detail; Fix = $Fix; Id = $Id })
+    }
+    foreach ($r in (ja $Raw 'Roles')) {
+        $n = js $r 'ServerName'; if (-not $n) { continue }
+        if (-not $I.Servers.Contains($n)) { $I.Servers[$n] = [pscustomobject]@{ Name = $n; Roles = (New-Object System.Collections.Generic.List[string]); Sites = (New-Object System.Collections.Generic.List[string]) } }
+        $role = (js $r 'RoleName') -replace '^SMS ', ''
+        if (-not $I.Servers[$n].Roles.Contains($role)) { $I.Servers[$n].Roles.Add($role) }
+        $sc = js $r 'SiteCode'; if ($sc -and -not $I.Servers[$n].Sites.Contains($sc)) { $I.Servers[$n].Sites.Add($sc) }
+    }
+    foreach ($c in $I.Connections) {
+        if (-not (jb $c 'Connected')) { & $addF 'High' (js $c 'SiteCode') (js $c 'Server') "Could not query the SMS Provider $(js $c 'Server')" (js $c 'Error') 'Run the analyzer where the SCCM console works, or open DCOM (135 + RPC), WinRM (5985) or the AdminService (443) to that server.' 'CONN' }
+    }
+    foreach ($s in $I.Sites) {
+        $st = js $s 'Status'
+        if ($st -and $st -ne '1') { & $addF $(if ($st -eq '3') { 'Critical' } else { 'Medium' }) (js $s 'SiteCode') (js $s 'ServerName') "Site $(js $s 'SiteCode') status is $($SiteStatusNames[$st])" "Site server $(js $s 'ServerName'), version $(js $s 'Version')." 'Check Administration > Site Configuration > Sites and Monitoring > Site Status.' 'SITE' }
+    }
+    foreach ($c in (ja $Raw 'Components')) {
+        $st = js $c 'Status'
+        if ($st -ne '1' -and $st -ne '2') { continue }
+        [void]$I.Components.Add($c)
+        if ($st -eq '2') {
+            & $addF 'High' (js $c 'SiteCode') (js $c 'MachineName') "Component $(js $c 'ComponentName') on $(Get-ShortHost (js $c 'MachineName')) is Critical" "$(js $c 'Errors') error(s), $(js $c 'Warnings') warning(s) since midnight (Monitoring > Component Status)." 'Right-click the component in Monitoring > System Status > Component Status > Show Messages > Errors, and see its log on that server.' "COMP:$(js $c 'ComponentName')"
+        }
+    }
+    foreach ($s in (ja $Raw 'SiteSystems')) {
+        $st = js $s 'Status'
+        $srv = Get-ShortHost (js $s 'SiteSystem')
+        $row = [pscustomobject]@{ SiteCode = (js $s 'SiteCode'); Server = $srv; Role = ((js $s 'Role') -replace '^SMS ', ''); Status = $st; PercentFree = (js $s 'PercentFree'); FreeGB = $(if (jd $s 'BytesFree') { [math]::Round((jd $s 'BytesFree') / 1MB, 1) } else { $null }) }
+        if ($st -eq '1' -or $st -eq '2') {
+            [void]$I.SiteSystems.Add($row)
+            & $addF $(if ($st -eq '2') { 'High' } else { 'Medium' }) $row.SiteCode $srv "Site system role $($row.Role) on $srv is $(if ($st -eq '2') { 'Critical' } else { 'Warning' })" ("Site System Status reports a problem" + $(if ($row.PercentFree) { "; storage $($row.PercentFree)% free" + $(if ($row.FreeGB) { " ($($row.FreeGB) GB)" }) } else { '' }) + '.') 'Usually low disk space or the role not responding: check the server, its disk space and the role''s log.' 'SITESYS'
+        }
+    }
+    foreach ($s in (ja $Raw 'SupSync')) {
+        $last = ConvertTo-DateValue (js $s 'LastSuccessfulSyncTime')
+        $err = js $s 'LastSyncErrorCode'
+        $errText = Get-ErrorText $err
+        $age = $(if ($last) { [math]::Round(($now - $last).TotalDays, 1) } else { $null })
+        $row = [pscustomobject]@{ SiteCode = (js $s 'SiteCode'); Server = (js $s 'WSUSServerName'); Upstream = (js $s 'WSUSSourceServer'); LastSuccess = $last; AgeDays = $age
+                                  State = (js $s 'LastSyncState'); StateTime = (ConvertTo-DateValue (js $s 'LastSyncStateTime')); Error = $errText; Catalog = (js $s 'SyncCatalogVersion') }
+        [void]$I.SupSync.Add($row)
+        if ($errText -or ($null -ne $age -and $age -gt 2) -or -not $last) {
+            $d = $(if ($last) { "Last successful sync $(Fmt $last) ($age days ago)." } else { 'No successful sync recorded.' }) + $(if ($errText) { " Last error: $errText." } else { '' }) + $(if ($row.Upstream) { " Upstream: $($row.Upstream)." } else { '' })
+            & $addF 'High' $row.SiteCode $row.Server "Software update sync on $(Get-ShortHost $row.Server) (site $($row.SiteCode)) is failing or stale" $d ($ServerSignatures | Where-Object { $_.Id -eq 'SUP_SYNC' }).Fix 'SUP_SYNC'
+        }
+    }
+    $dpGroups = @{}
+    foreach ($p in (ja $Raw 'DpContent')) {
+        $srv = Get-ShortHost (js $p 'ServerNALPath'); $st = js $p 'State'
+        $k = "$srv|$st"
+        if (-not $dpGroups.ContainsKey($k)) { $dpGroups[$k] = [pscustomobject]@{ Server = $srv; SiteCode = (js $p 'SiteCode'); State = $st; StateName = $DpStateNames[$st]; Count = 0; Packages = (New-Object System.Collections.Generic.List[string]) } }
+        $g = $dpGroups[$k]; $g.Count++; if ($g.Packages.Count -lt 15) { $g.Packages.Add((js $p 'PackageID')) }
+    }
+    foreach ($g in ($dpGroups.Values | Sort-Object Server, State)) {
+        [void]$I.DpContent.Add($g)
+        if ($g.State -eq '3' -or $g.State -eq '6') { & $addF 'High' $g.SiteCode $g.Server "$(Plural $g.Count 'package') failed to distribute to $($g.Server)" ("$($g.StateName): " + ($g.Packages -join ', ') + $(if ($g.Count -gt $g.Packages.Count) { ', ...' })) ($ServerSignatures | Where-Object { $_.Id -eq 'CONTENT' }).Fix 'CONTENT' }
+        elseif ($g.State -eq '2' -or $g.State -eq '5') { & $addF 'Medium' $g.SiteCode $g.Server "$(Plural $g.Count 'package') retrying distribution to $($g.Server)" ($g.Packages -join ', ') ($ServerSignatures | Where-Object { $_.Id -eq 'CONTENT' }).Fix 'CONTENT' }
+    }
+    foreach ($m in $I.StatusMessages) {
+        $id = js $m 'MessageID'
+        if ($id -eq '6703') { & $addF 'High' (js $m 'SiteCode') (js $m 'MachineName') "WSUS synchronization failed $(Plural (ji $m 'Count') 'time') on $(Get-ShortHost (js $m 'MachineName'))" ("Status message 6703, last $(Fmt (ConvertTo-DateValue (js $m 'Last'))). " + (@(jae $m 'Strings') -join ' | ')) ($ServerSignatures | Where-Object { $_.Id -eq 'SUP_SYNC' }).Fix 'SUP_SYNC' }
+        elseif ($id -eq '5436') { & $addF 'Critical' (js $m 'SiteCode') (js $m 'MachineName') "Management point $(Get-ShortHost (js $m 'MachineName')) is not responding to HTTP requests" ("Status message 5436 x$(ji $m 'Count'), last $(Fmt (ConvertTo-DateValue (js $m 'Last'))). " + (@(jae $m 'Strings') -join ' | ')) ($ServerSignatures | Where-Object { $_.Id -eq 'MP' }).Fix 'MP' }
+    }
+    $since = $(if ($I.Generated) { $I.Generated.AddDays(-[math]::Max(1, [int]$I.Days)) } else { $now.AddDays(-7) })
+    foreach ($l in (ja $Raw 'Logs')) {
+        $srv = js $l 'Server'; $log = js $l 'Log'
+        $src = [pscustomobject]@{ Server = $srv; Log = $log; Path = (js $l 'Path'); Error = (js $l 'Error'); Errors = 0; Warnings = 0 }
+        [void]$I.LogSources.Add($src)
+        if ($src.Error) { continue }
+        $entries = New-Object System.Collections.Generic.List[object]
+        $text = js $l 'Text'   # CI test data passes raw log text instead of parsed entries
+        if ($text) { foreach ($e in (ConvertFrom-ServerLogText $text $since)) { $entries.Add($e) } }
+        foreach ($e in (ja $l 'Entries')) { $entries.Add([pscustomobject]@{ Time = (ConvertTo-DateValue (js $e 'Time')); Sev = (js $e 'Sev'); Comp = (js $e 'Comp'); Msg = (js $e 'Msg') }) }
+        $src.Errors = @($entries | Where-Object { $_.Sev -eq 'E' }).Count
+        $src.Warnings = @($entries | Where-Object { $_.Sev -eq 'W' }).Count
+        $groups = @{}
+        foreach ($e in ($entries | Where-Object { $_.Sev -eq 'E' })) {
+            $k = Get-NormalizedMessage $e.Msg
+            if (-not $groups.ContainsKey($k)) { $groups[$k] = [pscustomobject]@{ Server = $srv; Log = $log; Message = $k; Count = 0; First = $e.Time; Last = $e.Time; Sample = $e.Msg } }
+            $g = $groups[$k]; $g.Count++
+            if ($e.Time -and (-not $g.First -or $e.Time -lt $g.First)) { $g.First = $e.Time }
+            if ($e.Time -and (-not $g.Last -or $e.Time -ge $g.Last)) { $g.Last = $e.Time; $g.Sample = $e.Msg }
+        }
+        foreach ($g in (@($groups.Values) | Sort-Object Count -Descending | Select-Object -First 12)) { [void]$I.LogGroups.Add($g) }
+        $sites = @(); if ($I.Servers.Contains($srv)) { $sites = @($I.Servers[$srv].Sites) }
+        foreach ($h in (Get-ServerSignatureHits $entries $log)) {
+            $sig = $ServerSignatures | Where-Object { $_.Id -eq $h.Id }
+            & $addF $sig.Severity ($sites -join ',') $srv "$($sig.Title): $(Get-ShortHost $srv)" ("$(Plural $h.Count 'error') in $log in the last $($I.Days) days, last $(Fmt $h.Last): $(Short $h.Sample 300)") $sig.Fix $h.Id
+        }
+    }
+    # The same problem seen twice on one server (status message + log, or two logs): keep the worst
+    # and add the other evidence to it.
+    $keep = [ordered]@{}
+    foreach ($f in $I.Findings) {
+        $k = $(if ($f.Id -match '^(COMP:|SITESYS|CONTENT|SITE$|CONN)') { "$($f.Server)|$($f.Id)|$($f.Title)" } else { "$($f.Server)|$($f.Id)" })
+        if (-not $keep.Contains($k)) { $keep[$k] = $f; continue }
+        $old = $keep[$k]
+        if ((Get-SevRank $f.Severity) -lt (Get-SevRank $old.Severity)) { $f.Detail = "$($f.Detail) Also: $($old.Title)."; $keep[$k] = $f }
+        else { $old.Detail = "$($old.Detail) Also: $($f.Title)." }
+    }
+    $sorted = @($keep.Values | Sort-Object @{ Expression = { Get-SevRank $_.Severity } }, SiteCode, Server)
+    $I.Findings.Clear(); foreach ($f in $sorted) { [void]$I.Findings.Add($f) }
+    return $I
+}
+
+function Invoke-AnalyzeSiteInfra {
+    # Adds the SCCM server problems that affect THIS host (its site, its SUP, its MP) as host findings.
+    $Inf = $script:Infra
+    if (-not $Inf) { return }
+    $C = $script:C
+    $hostSite = js $C 'Sccm.SiteCode'
+    $sup = Get-ShortHost $(if (js $C 'Sccm.UpdateSource.ContentLocation') { js $C 'Sccm.UpdateSource.ContentLocation' } elseif (js $C 'Sccm.WsusUrlFromLog') { js $C 'Sccm.WsusUrlFromLog' } else { js $C 'WindowsUpdate.Policy.WUServer' })
+    $mp = Get-ShortHost (js $C 'Sccm.ManagementPoint')
+    $siteWide = @('SUP_SYNC', 'SITE_SQL', 'REPL', 'SITE', 'POLICY')
+    $n = 0
+    foreach ($f in $Inf.Findings) {
+        if (@('Critical', 'High') -notcontains $f.Severity) { continue }
+        $sites = @(([string]$f.SiteCode).Split(',') | Where-Object { $_ })
+        $relevant = ($f.Server -and ($f.Server -eq $sup -or $f.Server -eq $mp)) -or
+                    ($hostSite -and ($sites -contains $hostSite) -and ($siteWide -contains $f.Id -or $f.Id -match '^COMP:SMS_(WSUS|MP_|POLICY|DATABASE|STATE_SYSTEM|SITE_COMPONENT)' -or $f.Id -eq 'WSUS_DOWN' -or $f.Id -eq 'WSUS_DB'))
+        if (-not $relevant) { continue }
+        $why = $(if ($f.Server -and $f.Server -eq $sup) { "its software update point $sup" } elseif ($f.Server -and $f.Server -eq $mp) { "its management point $mp" } else { "its site $hostSite" })
+        Add-Finding $f.Severity 'SCCM servers' "On the SCCM servers: $($f.Title)" ("Affects this device through ${why}. " + $f.Detail) $f.Fix
+        $n++
+    }
+    if ($n -eq 0 -and $Inf.Findings.Count -gt 0) { Add-Note "SCCM server checks found $(Plural $Inf.Findings.Count 'problem'), none of them on this device's site ($hostSite), SUP ($sup) or MP ($mp). See SccmInfrastructure.html." }
+}
+
+#endregion
 
 function ConvertTo-ServerUpdate($u, $Deployed) {
     $id = [uint32](Get-SmsProp $u 'CI_ID')
@@ -2302,6 +2780,8 @@ function Invoke-BuildRecentInstalls {
 $DiagnosisRules = @(
     @{ Key = 'CLIENT'; Cause = 'The SCCM client is missing or broken'
        Match = 'ConfigMgr client is not installed|CCM WMI namespace|SMS Agent Host \(CcmExec\) is|not assigned to a site|Software Updates are disabled in client settings|CCMEval health check|WMI repository|client action.* couldn.t be triggered|client certificate expired' }
+    @{ Key = 'SITE'; Cause = 'A problem on the SCCM servers (site, software update point or management point) is affecting this device'
+       Match = '^On the SCCM servers:' }
     @{ Key = 'COMM'; Cause = "The device can't talk to SCCM (management point, registration or certificates)"
        Match = "Can't resolve|Can't connect to|management point|certificate or PKI|registration|was not found in SCCM|client as inactive|policy request|GUID doesn't match|policy retrieval errors|no machine policy activity" }
     @{ Key = 'SCAN'; Cause = "The device can't complete a software update scan against the SUP"
@@ -2321,6 +2801,42 @@ $DiagnosisRules = @(
     @{ Key = 'POLICY'; Cause = 'Local policy or security software is blocking updates'
        Match = 'AppLocker|Installer blocked by policy|\) is disabled|paused in Settings|deferral policies' }
 )
+
+function Get-RepairPlanText([string]$Name) {
+    switch ($Name) {
+        'WindowsUpdate' { 'Stops the update services, renames SoftwareDistribution and catroot2, replaces a corrupt Registry.pol, re-enables disabled services, starts them and triggers an SCCM scan' }
+        'SccmClient' { 'Checks/salvages WMI, clears unused ccmcache content, runs CcmEval, restarts CcmExec, requests full policy and triggers policy, scan and evaluation' }
+        'Servicing' { 'Frees disk space (component cleanup, Delivery Optimization cache, old temp files), then DISM /RestoreHealth and sfc /scannow (15-60 min)' }
+        'RestartBlockers' { 'Turns off Fast Startup and lists anything else blocking a restart' }
+        'DotNet' { 'Uninstalls the .NET runtimes/SDKs marked safe to remove in the .NET removal section, after re-checking none is in use' }
+        default { $Name }
+    }
+}
+
+function Invoke-BuildRecommendedFixes {
+    # Maps the diagnosis to the repairs in Repair\Invoke-UpdateHealthRepair.ps1 (-Fix <name>).
+    $X = $script:Ctx; $C = $script:C
+    $keys = @($script:R.Diagnosis | ForEach-Object { $_.Key })
+    $titles = @($script:R.Findings | Where-Object { @('Critical', 'High', 'Medium') -contains $_.Severity } | ForEach-Object { $_.Title })
+    $has = { param([string]$re) (@($titles | Where-Object { $_ -match $re }).Count -gt 0) }
+    $list = $script:R.RecommendedFixes
+    $add = { param([string]$n, [string]$why) if (-not @($list | Where-Object { $_.Name -eq $n }).Count) { [void]$list.Add([pscustomobject]@{ Name = $n; Reason = $why }) } }
+    if (& $has 'Fast Startup') { & $add 'RestartBlockers' 'Fast Startup is on, so "Shut down" never finishes pending updates' }
+    if ($keys -contains 'SCAN' -or (& $has 'Registry\.pol|SoftwareDistribution folder is|Windows Update service|wuauserv|BITS')) {
+        & $add 'WindowsUpdate' $(if (& $has 'Registry\.pol') { 'the local Group Policy file is corrupt or overriding the WSUS settings' } elseif ($keys -contains 'SCAN') { 'update scans are failing or not completing' } else { 'a Windows Update component is stopped, disabled or oversized' })
+    }
+    if ($X.SccmInstalled -and ($keys -contains 'CLIENT' -or $keys -contains 'SCAN' -or (& $has 'policy (request|retrieval)|registration|GUID doesn.t match|ccmcache is only|no machine policy activity'))) {
+        & $add 'SccmClient' $(if ($keys -contains 'CLIENT') { 'the SCCM client is unhealthy' } else { 'refresh the client cache, policy and scan after the other fixes' })
+    }
+    if (($keys -contains 'INSTALL' -and (& $has 'Component store corruption|servicing \(CBS\) error|0x800f')) -or $keys -contains 'DISK') {
+        & $add 'Servicing' $(if ($keys -contains 'DISK') { 'low disk space; also repairs the component store' } else { 'servicing (component store) errors are failing installs' })
+    }
+    if ($script:R.DotNetDeps) {
+        $dn = @($script:R.DotNetDeps.Items | Where-Object { $_.Removable -and ($_.Eol -or $_.Superseded) -and $_.Recommendation -notmatch '^(Keep|Optional)' })
+        if ($dn.Count) { & $add 'DotNet' ((Plural $dn.Count '.NET install') + ' out of support or superseded and not used by anything found') }
+    }
+    $script:R.RestartFirst = (jb $C 'PendingReboot.Any')
+}
 
 function Invoke-BuildDiagnosis {
     $diag = New-Object System.Collections.ArrayList
@@ -2361,6 +2877,7 @@ function Invoke-Analysis($Data) {
         Wsus = $null; WsusError = $null; LatestKb = $null; CuPattern = $null; MonthsBehind = 0
         Diagnosis = (New-Object System.Collections.ArrayList)
         DotNetDeps = $null; DotNetVerdicts = $null
+        RecommendedFixes = (New-Object System.Collections.ArrayList); RestartFirst = $false
     }
     $name = js $Data 'System.ComputerName'; if (-not $name) { $name = js $Data 'Meta.ComputerName' }
     $script:R.ComputerName = $name
@@ -2389,6 +2906,7 @@ function Invoke-Analysis($Data) {
     Invoke-Step 'Event logs' { Invoke-AnalyzeEvents }
     Invoke-Step 'Connectivity' { Invoke-AnalyzeConnectivity }
     Invoke-Step 'SCCM server' { Invoke-AnalyzeServer }
+    Invoke-Step 'SCCM servers health' { Invoke-AnalyzeSiteInfra }
     Invoke-Step 'WSUS' { Invoke-AnalyzeWsus }
     Invoke-Step 'Missing updates' { Invoke-BuildMissing }
     Invoke-Step 'Recent installs' { Invoke-BuildRecentInstalls }
@@ -2397,6 +2915,7 @@ function Invoke-Analysis($Data) {
         Add-Finding 'OK' 'Summary' 'No critical or high-severity problems found' 'Review medium/low findings below.' $null
     }
     Invoke-Step 'Diagnosis' { Invoke-BuildDiagnosis }
+    Invoke-Step 'Recommended repairs' { Invoke-BuildRecommendedFixes }
     $sorted = @($script:R.Findings | Sort-Object @{ Expression = { Get-SevRank $_.Severity } }, @{ Expression = { $_.Area } })
     $script:R.Findings.Clear()
     foreach ($f in $sorted) { [void]$script:R.Findings.Add($f) }
@@ -2424,6 +2943,7 @@ th{background:#f0f3f7;font-weight:600;position:sticky;top:0}tr:hover td{backgrou
 details{margin:6px 0}summary{cursor:pointer;color:#2b5797;font-weight:600}code,.mono{font-family:Consolas,monospace;font-size:12px}
 .muted{color:var(--muted)}.fix{color:#22543d}.small{font-size:12px}ul{margin:4px 0 4px 18px;padding:0}
 nav{font-size:13px;margin:0 0 16px}nav a{margin-right:14px;color:#2b5797;text-decoration:none}
+pre{white-space:pre-wrap;background:#f0f3f7;border:1px solid var(--line);border-radius:6px;padding:8px 10px}
 @media print{nav{display:none}th{position:static}section{break-inside:avoid}}
 '@
 
@@ -2488,6 +3008,15 @@ function Build-Report($Res) {
         foreach ($d in $Res.Diagnosis) { $n++; $rows.Add(@([string]$n, (Badge $d.Severity), ('<b>' + (Enc $d.Cause) + '</b>'), ('<span class="small">' + (Enc $d.Evidence) + '</span>'), ('<span class="fix small">' + (Enc $d.Action) + '</span>'))) }
         W '<h3>All contributing causes (in the order to fix them)</h3>'
         Write-Table @('#', 'Severity', 'Cause', 'Evidence', 'Fix') $rows $null
+    }
+    if ($Res.RecommendedFixes.Count -gt 0) {
+        W '<h3>Suggested repairs</h3>'
+        $rows = New-RowList
+        foreach ($f in $Res.RecommendedFixes) { $rows.Add(@(('<b>' + (Enc $f.Name) + '</b>'), (Enc $f.Reason), ('<span class="small">' + (Enc (Get-RepairPlanText $f.Name)) + '</span>'))) }
+        Write-Table @('Repair', 'Why', 'What it does') $rows $null
+        if ($Res.RestartFirst) { W '<p class="fix"><b>Restart the host first:</b> a restart is already pending, and the servicing repair can''t run until it has happened.</p>' }
+        W ('<p class="small">Copy <b>analysis.json</b> from this report''s folder to the host, then in an elevated PowerShell on the host (it asks Y/N before each repair and never restarts):</p><pre class="mono small">' +
+            (Enc ".\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Recommended -AnalysisPath .\analysis.json -WhatIf   # preview`n.\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Recommended -AnalysisPath .\analysis.json") + '</pre>')
     }
     W '</section>'
 
@@ -2617,6 +3146,10 @@ function Build-Report($Res) {
     W '</section>'
 
     W '<section id="server"><h2>SCCM server view</h2>'
+    if ($script:Infra) {
+        $infraHits = @($Res.Findings | Where-Object { $_.Area -eq 'SCCM servers' }).Count
+        W ('<p class="small">SCCM server health: ' + $(if ($infraHits) { "<b>$infraHits problem(s) on the SCCM servers affect this device</b> (listed under Findings). " } else { 'nothing found on the SCCM servers that affects this device. ' }) + '<a href="../SccmInfrastructure.html">Open the SCCM infrastructure report</a> (' + (Plural $script:Infra.Findings.Count 'problem') + ' across all sites).</p>')
+    }
     if (-not $Res.Server) {
         $msg = $(if ($Res.ServerError) { "Not available: $($Res.ServerError)" } else { 'Not checked. Run the analyzer with -SiteServer <SMS Provider>.' })
         W ('<p class="muted">' + (Enc $msg) + '</p>')
@@ -2873,7 +3406,9 @@ function Build-Report($Res) {
 function Build-Index($Results, [string]$Root) {
     $script:SB = New-Object System.Text.StringBuilder
     W ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Update Health Summary</title><style>' + $Css + '</style></head><body>')
-    W ("<header><h1>Update Health Summary</h1><div class=`"sub`">$($Results.Count) devices &middot; " + (Enc (Fmt (Get-Date))) + '</div></header><main><section>')
+    W ("<header><h1>Update Health Summary</h1><div class=`"sub`">$($Results.Count) devices &middot; " + (Enc (Fmt (Get-Date))) + '</div></header><main>')
+    if ($script:Infra) { W ('<section><b>SCCM servers:</b> ' + (Plural @($script:Infra.Findings | Where-Object { @('Critical', 'High') -contains $_.Severity }).Count 'critical/high problem') + ' across ' + (Plural @($script:Infra.Sites).Count 'site') + '. <a href="SccmInfrastructure.html">Open the SCCM infrastructure report</a></section>') }
+    W '<section>'
     $rows = New-RowList
     foreach ($x in ($Results | Sort-Object @{ Expression = { if ((Get-SevCount $_ 'Critical') -gt 0) { 0 } else { 1 } } }, @{ Expression = { Get-SevCount $_ 'High' }; Descending = $true })) {
         $top = $x.Findings | Select-Object -First 1
@@ -2920,7 +3455,8 @@ function Export-AnalysisJson($Res, [string]$Path) {
     foreach ($s in @('Critical', 'High', 'Medium', 'Low', 'Info')) { $summary[$s] = Get-SevCount $Res $s }
     $doc = [ordered]@{
         ComputerName = $Res.ComputerName; CollectedAt = (Fmt $Res.CollectedAt); AnalyzedAt = (Fmt (Get-Date)); AnalyzerVersion = "PowerShell $AnalyzerVersion"
-        Summary = $summary; Diagnosis = $Res.Diagnosis; Updates = $Res.Updates; Findings = $Res.Findings; MissingUpdates = $Res.Missing; RecentInstalls = $Res.RecentInstalls; Notes = $Res.Notes
+        Summary = $summary; Diagnosis = $Res.Diagnosis; RecommendedFixes = @($Res.RecommendedFixes); RestartFirst = $Res.RestartFirst
+        RepairCommand = $(if ($Res.RecommendedFixes.Count) { '.\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Recommended -AnalysisPath .\analysis.json' } else { $null }); Updates = $Res.Updates; Findings = $Res.Findings; MissingUpdates = $Res.Missing; RecentInstalls = $Res.RecentInstalls; Notes = $Res.Notes
         MicrosoftData = [ordered]@{
             WindowsVersions = @($script:WinVersions | Where-Object { $_.Family -eq 'Client' }).Count
             WindowsReleaseBuilds = (@($script:WinReleases.Keys | Where-Object { $_ -like 'Client|*' } | ForEach-Object { $script:WinReleases[$_].Count }) | Measure-Object -Sum).Sum
@@ -3019,6 +3555,109 @@ function New-Grid([string[]]$Columns, [int[]]$Weights, [bool]$Wrap) {
     return $g
 }
 
+function Build-InfraReport($Inf) {
+    $script:SB = New-Object System.Text.StringBuilder(131072)
+    $sites = @($Inf.Sites | ForEach-Object { js $_ 'SiteCode' } | Where-Object { $_ })
+    W ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SCCM infrastructure health</title><style>' + $Css + '</style></head><body>')
+    W ('<header><h1>SCCM infrastructure health</h1><div class="sub">' + (Enc ("Sites: " + $(if ($sites.Count) { $sites -join ', ' } else { 'unknown' }) + " · servers: $($Inf.Servers.Count) · last $($Inf.Days) days · generated " + (Fmt $Inf.Generated))) + '</div><div class="chips">')
+    foreach ($s in @('Critical', 'High', 'Medium')) { W ("<div class=`"chip`"><b>$(@($Inf.Findings | Where-Object { $_.Severity -eq $s }).Count)</b>$s</div>") }
+    W '</div></header><main>'
+    W '<nav><a href="#problems">Problems</a><a href="#sites">Sites and servers</a><a href="#sync">Update sync</a><a href="#components">Component status</a><a href="#sitesys">Site system status</a><a href="#content">DP content</a><a href="#statmsg">Status messages</a><a href="#logs">Server logs</a><a href="#collection">Data collection</a></nav>'
+
+    W '<section id="problems"><h2>Problems found, worst first</h2>'
+    $rows = New-RowList
+    foreach ($f in $Inf.Findings) { $rows.Add(@((Badge $f.Severity), (Enc $f.SiteCode), (Enc $f.Server), ('<b>' + (Enc $f.Title) + '</b><div class="small muted">' + (Enc $f.Detail) + '</div>'), ('<span class="fix small">' + (Enc $f.Fix) + '</span>'))) }
+    Write-Table @('Severity', 'Site', 'Server', 'Problem', 'Fix') $rows 'No problems found on the SCCM servers.'
+    W '</section>'
+
+    W '<section id="sites"><h2>Sites and servers</h2>'
+    $rows = New-RowList
+    foreach ($s in $Inf.Sites) { $rows.Add(@((Enc (js $s 'SiteCode')), (Enc (js $s 'SiteName')), (Enc $SiteTypeNames[(js $s 'Type')]), (Enc (js $s 'ServerName')), (Enc (js $s 'Version')), (Enc $SiteStatusNames[(js $s 'Status')]), (Enc (js $s 'ReportingSiteCode')))) }
+    Write-Table @('Site', 'Name', 'Type', 'Site server', 'Version', 'Status', 'Parent') $rows 'No site information (not connected).'
+    $rows = New-RowList
+    foreach ($k in $Inf.Servers.Keys) {
+        $sv = $Inf.Servers[$k]
+        $src = @($Inf.LogSources | Where-Object { $_.Server -eq $k })
+        $read = @($src | Where-Object { -not $_.Error }).Count
+        $rows.Add(@((Enc $k), (Enc ($sv.Sites -join ', ')), ('<span class="small">' + (Enc ($sv.Roles -join ', ')) + '</span>'), (Enc $(if ($src.Count) { "$read of $($src.Count) read" } else { '-' }))))
+    }
+    W '<h3>Site systems</h3>'
+    Write-Table @('Server', 'Sites', 'Roles', 'Logs') $rows 'No site systems listed.'
+    W '</section>'
+
+    W '<section id="sync"><h2>Software update point synchronization</h2>'
+    $rows = New-RowList
+    foreach ($s in $Inf.SupSync) {
+        $bad = ($s.Error -or ($null -ne $s.AgeDays -and $s.AgeDays -gt 2) -or -not $s.LastSuccess)
+        $rows.Add(@($(if ($bad) { Badge 'High' } else { Badge 'OK' }), (Enc $s.SiteCode), (Enc $s.Server), (Enc $s.Upstream), (Enc ((Fmt $s.LastSuccess) + $(if ($null -ne $s.AgeDays) { " ($($s.AgeDays) d ago)" }))), (Enc ($s.State + $(if ($s.StateTime) { ' at ' + (Fmt $s.StateTime) }))), (Enc $s.Error), (Enc $s.Catalog)))
+    }
+    Write-Table @('', 'Site', 'SUP', 'Upstream', 'Last successful sync', 'Last state', 'Last error', 'Catalog') $rows 'No SUP sync status (no software update point, or not connected).'
+    W '</section>'
+
+    W '<section id="components"><h2>Component status (Critical and Warning, since midnight)</h2>'
+    $rows = New-RowList
+    foreach ($c in ($Inf.Components | Sort-Object { js $_ 'Status' } -Descending)) { $rows.Add(@($(if ((js $c 'Status') -eq '2') { Badge 'High' } else { Badge 'Medium' }), (Enc (js $c 'SiteCode')), (Enc (js $c 'MachineName')), (Enc (js $c 'ComponentName')), (Enc (js $c 'Errors')), (Enc (js $c 'Warnings')))) }
+    Write-Table @('Status', 'Site', 'Server', 'Component', 'Errors', 'Warnings') $rows 'All components OK.'
+    W '</section>'
+
+    W '<section id="sitesys"><h2>Site system status (not OK)</h2>'
+    $rows = New-RowList
+    foreach ($s in $Inf.SiteSystems) { $rows.Add(@($(if ($s.Status -eq '2') { Badge 'High' } else { Badge 'Medium' }), (Enc $s.SiteCode), (Enc $s.Server), (Enc $s.Role), (Enc $(if ($s.PercentFree) { "$($s.PercentFree)%" + $(if ($s.FreeGB) { " ($($s.FreeGB) GB)" }) })))) }
+    Write-Table @('Status', 'Site', 'Server', 'Role', 'Storage free') $rows 'All site system roles OK.'
+    W '</section>'
+
+    W '<section id="content"><h2>Distribution point content not in a good state</h2>'
+    $rows = New-RowList
+    foreach ($g in $Inf.DpContent) { $rows.Add(@($(if ($g.State -in '3', '6') { Badge 'High' } elseif ($g.State -in '2', '5') { Badge 'Medium' } else { Badge 'Info' }), (Enc $g.SiteCode), (Enc $g.Server), (Enc $g.StateName), [string]$g.Count, ('<span class="small mono">' + (Enc ($g.Packages -join ', ')) + '</span>'))) }
+    Write-Table @('', 'Site', 'Distribution point', 'State', 'Packages', 'Examples') $rows 'All content is installed on all distribution points.'
+    W '</section>'
+
+    W "<section id=`"statmsg`"><h2>Error status messages (last $($Inf.Days) days)</h2>"
+    $rows = New-RowList
+    foreach ($m in ($Inf.StatusMessages | Sort-Object { ji $_ 'Count' } -Descending)) {
+        $id = js $m 'MessageID'
+        $rows.Add(@((Enc (js $m 'SiteCode')), (Enc (js $m 'MachineName')), (Enc (js $m 'Component')), (Enc ($id + $(if ($StatusMessageNames[$id]) { ' ' + $StatusMessageNames[$id] }))), [string](ji $m 'Count'), (Enc (Fmt (ConvertTo-DateValue (js $m 'Last')))), ('<span class="small">' + (Enc (Short (@(jae $m 'Strings') -join ' | ') 400)) + '</span>')))
+    }
+    Write-Table @('Site', 'Server', 'Component', 'Message ID', 'Count', 'Last', 'Details (insertion strings)') $rows 'No error status messages read (none, or connected over the AdminService).'
+    W '<p class="small muted">Full text of a message: Monitoring > System Status > Status Message Queries, or right-click the component in Component Status > Show Messages.</p></section>'
+
+    W "<section id=`"logs`"><h2>Errors in the server logs (last $($Inf.Days) days)</h2>"
+    foreach ($srv in (@($Inf.LogGroups | ForEach-Object { $_.Server }) | Select-Object -Unique)) {
+        W ('<h3>' + (Enc $srv) + '</h3>')
+        $rows = New-RowList
+        foreach ($g in ($Inf.LogGroups | Where-Object { $_.Server -eq $srv } | Sort-Object Log, @{ Expression = { $_.Count }; Descending = $true })) {
+            $rows.Add(@((Enc $g.Log), [string]$g.Count, (Enc (Fmt $g.First)), (Enc (Fmt $g.Last)), ('<span class="small mono">' + (Enc (Short $g.Sample 500)) + '</span>')))
+        }
+        Write-Table @('Log', 'Count', 'First', 'Last', 'Latest example') $rows $null
+    }
+    if (@($Inf.LogGroups).Count -eq 0) { W '<p class="muted">No errors in the logs that were read (see Data collection for logs that could not be read).</p>' }
+    W '</section>'
+
+    W '<section id="collection"><h2>Data collection</h2>'
+    $rows = New-RowList
+    foreach ($c in $Inf.Connections) { $rows.Add(@((Enc (js $c 'Server')), (Enc (js $c 'SiteCode')), (Enc (js $c 'Mode')), $(if (jb $c 'Connected') { Badge 'OK' } else { Badge 'High' }), ('<span class="small">' + (Enc (js $c 'Error')) + '</span>'))) }
+    W '<h3>SMS Provider connections</h3>'
+    Write-Table @('Server', 'Site', 'Method', 'Connected', 'Error') $rows 'No -SiteServer given.'
+    $rows = New-RowList
+    foreach ($l in ($Inf.LogSources | Sort-Object Server, Log)) { $rows.Add(@((Enc $l.Server), (Enc $l.Log), $(if ($l.Error) { '<span class="small muted">' + (Enc $l.Error) + '</span>' } else { '<span class="small mono">' + (Enc $l.Path) + '</span>' }), [string]$l.Errors, [string]$l.Warnings)) }
+    W '<h3>Server logs</h3>'
+    Write-Table @('Server', 'Log', 'Path / why not read', 'Errors', 'Warnings') $rows 'Server logs were not read (-NoServerLogs, or no site systems listed).'
+    if (@($Inf.Errors).Count) { W '<h3>Queries that failed</h3><ul>'; foreach ($e in $Inf.Errors) { W ('<li class="small">' + (Enc $e) + '</li>') }; W '</ul>' }
+    W '</section></main></body></html>'
+    return $script:SB.ToString()
+}
+
+function Export-InfraJson($Inf, [string]$Path) {
+    $doc = [ordered]@{
+        Generated = (Fmt $Inf.Generated); Days = $Inf.Days; AnalyzerVersion = "PowerShell $AnalyzerVersion"
+        Findings = @($Inf.Findings); Sites = @($Inf.Sites); Servers = @($Inf.Servers.Values); SupSync = @($Inf.SupSync)
+        Components = @($Inf.Components); SiteSystems = @($Inf.SiteSystems); DpContent = @($Inf.DpContent); StatusMessages = @($Inf.StatusMessages)
+        LogErrors = @($Inf.LogGroups); LogSources = @($Inf.LogSources); Connections = @($Inf.Connections); Errors = @($Inf.Errors)
+    }
+    $json = ConvertTo-Json -InputObject (ConvertTo-Plain $doc) -Depth 8
+    [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function Show-ResultsWindow($Results) {
     try {
         Add-Type -AssemblyName System.Windows.Forms
@@ -3065,7 +3704,15 @@ function Show-ResultsWindow($Results) {
     $notesBox.Multiline = $true; $notesBox.ReadOnly = $true; $notesBox.ScrollBars = 'Vertical'; $notesBox.Dock = 'Fill'
     $notesBox.BackColor = [System.Drawing.Color]::White
     $tabNeeds.Controls.Add($needsGrid); $tabWhy.Controls.Add($whyGrid); $tabNotes.Controls.Add($notesBox)
-    $tabs.TabPages.AddRange(@($tabDiag, $tabNeeds, $tabWhy, $tabNet, $tabNotes))
+    $tabInfra = New-Object System.Windows.Forms.TabPage; $tabInfra.Text = 'SCCM servers'
+    $infraGrid = New-Grid @('Severity', 'Site', 'Server', 'Problem', 'Details', 'Fix') @(55, 45, 80, 220, 280, 280) $true
+    $tabInfra.Controls.Add($infraGrid)
+    if ($script:Infra) {
+        foreach ($f in $script:Infra.Findings) { $n = $infraGrid.Rows.Add($f.Severity, $f.SiteCode, $f.Server, $f.Title, $f.Detail, $f.Fix); $infraGrid.Rows[$n].DefaultCellStyle.BackColor = Get-SevColor $f.Severity }
+        $tabInfra.Text = "SCCM servers ($(@($script:Infra.Findings | Where-Object { @('Critical', 'High') -contains $_.Severity }).Count) critical/high)"
+    }
+    else { [void]$infraGrid.Rows.Add('', '', '', 'Not checked: run the analyzer with -SiteServer to check the SCCM servers.', '', '') }
+    $tabs.TabPages.AddRange(@($tabDiag, $tabNeeds, $tabWhy, $tabNet, $tabInfra, $tabNotes))
     $split.Panel2.Controls.Add($tabs)
 
     $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -3102,6 +3749,10 @@ function Show-ResultsWindow($Results) {
             $k++
             $n = $u.Diag.Rows.Add([string]$k, $d.Severity, $d.Cause, $d.Evidence, $d.Action)
             $u.Diag.Rows[$n].DefaultCellStyle.BackColor = Get-SevColor $d.Severity
+        }
+        foreach ($f in $res.RecommendedFixes) {
+            $n = $u.Diag.Rows.Add('', 'Repair', "Suggested repair: $($f.Name)", $f.Reason, '.\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Recommended -AnalysisPath .\analysis.json (copy analysis.json from the report folder to the host)')
+            $u.Diag.Rows[$n].DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(226, 239, 252)
         }
         if ($res.DotNetDeps) {
             $removable = 0
@@ -3212,11 +3863,14 @@ foreach ($raw in $InputPath) {
     }
 }
 $bundles = @($bundles | Select-Object -Unique)
-if ($bundles.Count -eq 0) { Write-Error 'No collection.json found in the given input(s).'; exit 1 }
-Write-Host "Bundles to analyze: $($bundles.Count)"
+$siteOnly = (-not $InputPath) -and ($SiteServer -or $SiteHealthTestData)
+if (-not $InputPath -and -not $siteOnly) { Write-Error 'Give -InputPath (collected bundles) and/or -SiteServer (to check the SCCM servers).'; exit 1 }
+if ($bundles.Count -eq 0 -and -not $siteOnly) { Write-Error 'No collection.json found in the given input(s).'; exit 1 }
+if ($siteOnly) { Write-Host 'No -InputPath: checking the SCCM servers only.' } else { Write-Host "Bundles to analyze: $($bundles.Count)" }
 
 # Microsoft reference data
-if ($Offline) { Write-Host 'Offline mode: using cached Microsoft data only.' } else { Write-Host 'Downloading Microsoft release data...' }
+if ($siteOnly) { } elseif ($Offline) { Write-Host 'Offline mode: using cached Microsoft data only.' } else { Write-Host 'Downloading Microsoft release data...' }
+if (-not $siteOnly) {
 Read-WindowsReleaseHtml (Get-CachedText 'windows11-release-information.html' @($Win11Url)) 'Client'
 Read-WindowsReleaseHtml (Get-CachedText 'windows10-release-information.html' @($Win10Url)) 'Client'
 Read-WindowsReleaseHtml (Get-CachedText 'windows-server-release-information.html' $ServerUrls) 'Server'
@@ -3225,15 +3879,45 @@ $clientRel = (@($script:WinReleases.Keys | Where-Object { $_ -like 'Client|*' } 
 $serverRel = (@($script:WinReleases.Keys | Where-Object { $_ -like 'Server|*' } | ForEach-Object { $script:WinReleases[$_].Count }) | Measure-Object -Sum).Sum
 Write-Host ("  Windows client: {0} versions / {1} release builds; Windows Server: {2} versions / {3} release builds; .NET channels: {4}" -f
     @($script:WinVersions | Where-Object { $_.Family -eq 'Client' }).Count, $clientRel, @($script:WinVersions | Where-Object { $_.Family -eq 'Server' }).Count, $serverRel, $script:DotNetChannels.Count)
+}
 
 if ($SiteServer) {
-    Write-Host "Connecting to SMS Provider $SiteServer ($SccmConnection)..."
     if ($SkipCertificateCheck) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true } }
-    Connect-SmsProvider $SiteServer $SiteCode $SccmConnection $Credential
-    if (-not $script:Sms.Connected) {
-        Write-Warning "Could not connect to SCCM on $SiteServer. $($script:Sms.Error)"
-        Write-Warning 'The report will still be built without the SCCM-side checks. See README > Troubleshooting > "RPC server is unavailable".'
+    foreach ($srv in ($SiteServer | Where-Object { $_ } | Select-Object -Unique)) {
+        Write-Host "Connecting to SMS Provider $srv ($SccmConnection)..."
+        Connect-SmsProvider $srv $(if (@($SiteServer).Count -eq 1) { $SiteCode } else { $null }) $SccmConnection $Credential
+        $script:Sms.HierarchySites = @()
+        if ($script:Sms.Connected) {
+            try { $script:Sms.HierarchySites = @(Invoke-SmsQuery 'SELECT SiteCode FROM SMS_Site' | ForEach-Object { Get-SmsStr $_ 'SiteCode' }) } catch { }
+        }
+        else {
+            Write-Warning "Could not connect to SCCM on $srv. $($script:Sms.Error)"
+            Write-Warning 'The report will still be built without the SCCM-side checks for that site. See README > Troubleshooting > "RPC server is unavailable".'
+        }
+        $script:SmsList.Add($script:Sms)
     }
+}
+New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
+if (($SiteServer -and -not $SkipSiteHealth) -or $SiteHealthTestData) {
+    Write-Host ''
+    Write-Host "Checking the SCCM servers (last $SiteHealthDays days$(if ($NoServerLogs) { ', no server logs' }))..."
+    try {
+        $siteRaw = $(if ($SiteHealthTestData) { ConvertFrom-JsonText ([System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $SiteHealthTestData).ProviderPath)) } else { Get-SiteHealthRaw $SiteHealthDays (-not $NoServerLogs) })
+        $script:Infra = Invoke-SiteHealthAnalysis $siteRaw
+        $infraHtml = Join-Path $OutputPath 'SccmInfrastructure.html'
+        [System.IO.File]::WriteAllText($infraHtml, (Build-InfraReport $script:Infra), (New-Object System.Text.UTF8Encoding($false)))
+        Export-InfraJson $script:Infra (Join-Path $OutputPath 'SccmInfrastructure.json')
+        Write-Host ("  SCCM servers: {0} critical, {1} high, {2} medium problem(s) across {3}" -f @($script:Infra.Findings | Where-Object { $_.Severity -eq 'Critical' }).Count, @($script:Infra.Findings | Where-Object { $_.Severity -eq 'High' }).Count, @($script:Infra.Findings | Where-Object { $_.Severity -eq 'Medium' }).Count, (Plural @($script:Infra.Sites).Count 'site'))
+        foreach ($f in ($script:Infra.Findings | Where-Object { (Get-SevRank $_.Severity) -le 1 } | Select-Object -First 12)) { Write-Host "    [$($f.Severity)] $($f.Title)" }
+        Write-Host "  Report: $infraHtml"
+    }
+    catch { Write-Warning "SCCM server checks failed: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; $script:Infra = $null }
+}
+if ($siteOnly) {
+    if ($Open -and $script:Infra) { Start-Process (Join-Path $OutputPath 'SccmInfrastructure.html') }
+    foreach ($n in $script:CacheNotes) { Write-Host "NOTE: $n" }
+    if (-not $script:Infra) { exit 1 }
+    exit 0
 }
 
 $results = New-Object System.Collections.Generic.List[object]
@@ -3243,6 +3927,7 @@ foreach ($bundle in $bundles) {
         Write-Host ''
         Write-Host "Analyzing $bundle"
         $data = ConvertFrom-JsonText ([System.IO.File]::ReadAllText($bundle))
+        $script:Sms = Select-SmsForHost (js $data 'Sccm.SiteCode')
         $res = Invoke-Analysis $data
         $res.BundlePath = $bundle
         $stamp = $(if ($res.CollectedAt) { $res.CollectedAt.ToString('yyyyMMdd-HHmmss', $Inv) } else { 'nodate' })

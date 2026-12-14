@@ -41,7 +41,9 @@ jobs:
             @("SELECT CI_ID, ArticleID FROM SMS_SoftwareUpdate WHERE LocalizedDisplayName LIKE '%Cumulative Update for Windows 11 Version 24H2 for x64-based%' AND IsExpired = false", ('SMS_SoftwareUpdate?$select=CI_ID,ArticleID&$filter=' + (E "contains(LocalizedDisplayName,'Cumulative Update for Windows 11 Version 24H2 for x64-based') and IsExpired eq false"))),
             @("SELECT CI_ID, Status FROM SMS_UpdateComplianceStatus WHERE MachineID = 16777220", ('SMS_UpdateComplianceStatus?$select=CI_ID,Status&$filter=' + (E 'MachineID eq 16777220'))),
             @("SELECT * FROM SMS_R_System WHERE Name = 'O\'BRIEN-PC'", ('SMS_R_System?$filter=' + (E "Name eq 'O''BRIEN-PC'"))),
-            @("SELECT * FROM SMS_Site", 'SMS_Site')
+            @("SELECT * FROM SMS_Site", 'SMS_Site'),
+            @("SELECT PackageID, State FROM SMS_PackageStatusDistPointsSummarizer WHERE State <> 0", ('SMS_PackageStatusDistPointsSummarizer?$select=PackageID,State&$filter=' + (E 'State ne 0'))),
+            @("SELECT * FROM SMS_StatusMessage WHERE Severity = -1073741824 AND RecordID >= 100", ('SMS_StatusMessage?$filter=' + (E 'Severity eq -1073741824 and RecordID ge 100')))
           )
           $bad = 0
           foreach ($c in $cases) {
@@ -241,6 +243,122 @@ jobs:
           $global:LASTEXITCODE = 0
           if ($failed) { throw 'End-to-end test failed (see errors above).' }
 
+      - name: SCCM server health (simulated sites) and repair script
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'e2e'
+          $failed = $false
+          $now = Get-Date
+          $iso = { param($d) $d.ToString('o') }
+          $srvLine = { param($msg, $comp, $d) "$msg  `$`$<$comp><$($d.ToString('MM-dd-yyyy HH:mm:ss.fff'))+300><thread=4242 (0x1092)>" }
+          $wsyncText = @(
+            (& $srvLine 'Starting Sync' 'SMS_WSUS_SYNC_MANAGER' $now.AddHours(-5)),
+            (& $srvLine 'Sync failed: WSUS update source not found on site ABC. Please refer to WCM.log for configuration error details.. Source: getSiteUpdateSource' 'SMS_WSUS_SYNC_MANAGER' $now.AddHours(-5)),
+            (& $srvLine 'STATMSG: ID=6703 SEV=E LEV=M SOURCE="SMS Server" COMP="SMS_WSUS_SYNC_MANAGER" SYS=CM01.corp.example.com SITE=ABC PID=1234 TID=5678 GMTDATE=Mon Dec 14 10:00:00.000 2026 ISTR0="WSUS update source not found"' 'SMS_WSUS_SYNC_MANAGER' $now.AddHours(-5)),
+            (& $srvLine 'Sync failed: WSUS update source not found on site ABC. Please refer to WCM.log for configuration error details.. Source: getSiteUpdateSource' 'SMS_WSUS_SYNC_MANAGER' $now.AddHours(-1)),
+            (& $srvLine 'Sync failed: an old error outside the window' 'SMS_WSUS_SYNC_MANAGER' $now.AddDays(-30)),
+            (& $srvLine 'Done synchronizing SMS with WSUS Server SUP01.corp.example.com, no errors' 'SMS_WSUS_SYNC_MANAGER' $now.AddHours(-2))
+          ) -join "`r`n"
+          $ctrlText = (& $srvLine 'Failed to connect to WSUS server SUP01.corp.example.com: The request failed with HTTP status 503: Service Unavailable.' 'SMS_WSUS_CONTROL_MANAGER' $now.AddHours(-3))
+          $sdText = "$($now.ToUniversalTime().AddHours(-4).ToString('yyyy-MM-dd HH:mm:ss.fff')) UTC`tError`tw3wp.12`tThreadEntry`tSystem.Data.SqlClient.SqlException (0x80131904): Execution Timeout Expired. The timeout period elapsed prior to completion of the operation`r`n$($now.ToUniversalTime().AddHours(-4).ToString('yyyy-MM-dd HH:mm:ss.fff')) UTC`tInfo`tw3wp.12`tThreadEntry`tWsusService started"
+          $mpText = '<![LOG[MP Control Manager detected MP is not responding to HTTP requests.  The http error is 12002.]LOG]!><time="' + $now.AddHours(-2).ToString('HH:mm:ss') + '.123+300" date="' + $now.AddHours(-2).ToString('M-d-yyyy') + '" component="SMS_MP_CONTROL_MANAGER" context="" type="3" thread="1" file="">'
+          $site = [ordered]@{
+            Generated = (& $iso $now); Days = 7
+            Connections = @(@{ Server = 'CM01.corp.example.com'; Mode = 'DCOM'; Connected = $true; SiteCode = 'ABC' }, @{ Server = 'CM02.corp.example.com'; Mode = $null; Connected = $false; SiteCode = $null; Error = 'DCOM: The RPC server is unavailable. || Port check: 135 (DCOM/RPC) blocked' })
+            Sites = @(@{ SiteCode = 'ABC'; SiteName = 'Headquarters'; ServerName = 'CM01.corp.example.com'; Type = '2'; Version = '5.00.9135.1000'; Status = '1' }, @{ SiteCode = 'XYZ'; SiteName = 'Branch'; ServerName = 'CM02.corp.example.com'; Type = '2'; Version = '5.00.9135.1000'; Status = '1' })
+            Roles = @(
+              @{ RoleName = 'SMS Site Server'; ServerName = 'CM01.corp.example.com'; SiteCode = 'ABC' }, @{ RoleName = 'SMS Management Point'; ServerName = 'CM01.corp.example.com'; SiteCode = 'ABC' },
+              @{ RoleName = 'SMS Software Update Point'; ServerName = 'SUP01.corp.example.com'; SiteCode = 'ABC' }, @{ RoleName = 'SMS Distribution Point'; ServerName = 'DP01.corp.example.com'; SiteCode = 'ABC' },
+              @{ RoleName = 'SMS Site Server'; ServerName = 'CM02.corp.example.com'; SiteCode = 'XYZ' })
+            Components = @(@{ SiteCode = 'ABC'; MachineName = 'CM01.corp.example.com'; ComponentName = 'SMS_WSUS_SYNC_MANAGER'; Status = '2'; Errors = '14'; Warnings = '0' }, @{ SiteCode = 'XYZ'; MachineName = 'CM02.corp.example.com'; ComponentName = 'SMS_NOTIFICATION_SERVER'; Status = '1'; Errors = '0'; Warnings = '3' })
+            SiteSystems = @(@{ SiteCode = 'ABC'; SiteSystem = '["Display=\\DP01.corp.example.com\"]MSWNET:["SMS_SITE=ABC"]\\DP01.corp.example.com\'; Role = 'SMS Distribution Point'; Status = '2'; BytesFree = '2097152'; PercentFree = '3' })
+            SupSync = @(@{ SiteCode = 'ABC'; WSUSServerName = 'SUP01.corp.example.com'; WSUSSourceServer = 'Microsoft Update'; LastSuccessfulSyncTime = (& $iso $now.AddDays(-9)); LastSyncState = '6703'; LastSyncStateTime = (& $iso $now.AddHours(-1)); LastSyncErrorCode = '-2146233079'; SyncCatalogVersion = '1234' })
+            DpContent = @(@{ PackageID = 'ABC00012'; ServerNALPath = '["Display=\\DP01.corp.example.com\"]MSWNET:["SMS_SITE=ABC"]\\DP01.corp.example.com\'; SiteCode = 'ABC'; State = '3' }, @{ PackageID = 'ABC00013'; ServerNALPath = '["Display=\\DP01.corp.example.com\"]MSWNET:["SMS_SITE=ABC"]\\DP01.corp.example.com\'; SiteCode = 'ABC'; State = '3' }, @{ PackageID = 'ABC00020'; ServerNALPath = '["Display=\\DP01.corp.example.com\"]MSWNET:["SMS_SITE=ABC"]\\DP01.corp.example.com\'; SiteCode = 'ABC'; State = '2' })
+            StatusMessages = @(@{ SiteCode = 'ABC'; MachineName = 'CM01.corp.example.com'; Component = 'SMS_WSUS_SYNC_MANAGER'; MessageID = '6703'; Count = 14; First = (& $iso $now.AddDays(-6)); Last = (& $iso $now.AddHours(-1)); Strings = @('WSUS update source not found') })
+            Logs = @(
+              @{ Server = 'CM01.corp.example.com'; Log = 'wsyncmgr.log'; Path = '\\CM01.corp.example.com\SMS_ABC\Logs\wsyncmgr.log'; Text = $wsyncText },
+              @{ Server = 'SUP01.corp.example.com'; Log = 'WSUSCtrl.log'; Path = '\\SUP01.corp.example.com\c$\SMS\Logs\WSUSCtrl.log'; Text = $ctrlText },
+              @{ Server = 'SUP01.corp.example.com'; Log = 'SoftwareDistribution.log'; Path = '\\SUP01.corp.example.com\c$\Program Files\Update Services\LogFiles\SoftwareDistribution.log'; Text = $sdText },
+              @{ Server = 'CM01.corp.example.com'; Log = 'mpcontrol.log'; Path = '\\CM01.corp.example.com\c$\Program Files\SMS_CCM\Logs\mpcontrol.log'; Text = $mpText },
+              @{ Server = 'DP01.corp.example.com'; Log = 'smsdpprov.log'; Path = $null; Error = 'not found (or no access)'; Entries = @() })
+            Errors = @('CM02.corp.example.com: not connected')
+          }
+          $siteJson = Join-Path $work 'sitehealth.json'
+          [IO.File]::WriteAllText($siteJson, ($site | ConvertTo-Json -Depth 8))
+
+          # 1. Site-only run (no -InputPath)
+          $out3 = Join-Path $work 'siteonly'
+          $log = & .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -SiteHealthTestData $siteJson -OutputPath $out3 *>&1
+          $exit = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          foreach ($e in @($log | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })) { Write-Host "::error::Site-only run: $($e.Exception.Message) $($e.InvocationInfo.PositionMessage)"; $failed = $true }
+          if ($exit) { Write-Host "::error::Site-only run exit code $exit"; $failed = $true }
+          if (-not (Test-Path "$out3\SccmInfrastructure.html")) { Write-Host '::error::SccmInfrastructure.html not written'; $failed = $true }
+          $inf = Get-Content "$out3\SccmInfrastructure.json" -Raw | ConvertFrom-Json
+          foreach ($f in $inf.Findings) { Write-Host "   [$($f.Severity)] $($f.Id) $($f.Server): $($f.Title)" }
+          $wantIds = @{ 'WSUS_DOWN' = 'SUP01'; 'WSUS_DB' = 'SUP01'; 'SUP_SYNC' = 'CM01'; 'MP' = 'CM01'; 'CONTENT' = 'DP01'; 'SITESYS' = 'DP01'; 'CONN' = 'CM02'; 'COMP:SMS_WSUS_SYNC_MANAGER' = 'CM01' }
+          foreach ($k in $wantIds.Keys) { if (-not @($inf.Findings | Where-Object { $_.Id -eq $k -and $_.Server -eq $wantIds[$k] }).Count) { Write-Host "::error::Site health: expected a $k finding for $($wantIds[$k])"; $failed = $true } }
+          if (@($inf.Findings | Where-Object { $_.Id -eq 'WSUS_DOWN' })[0].Severity -ne 'Critical') { Write-Host '::error::WSUS_DOWN should be Critical'; $failed = $true }
+          if (@($inf.LogErrors | Where-Object { $_.Sample -like '*old error outside the window*' }).Count) { Write-Host '::error::log entries older than the window were counted'; $failed = $true }
+          if (@($inf.LogErrors | Where-Object { $_.Sample -like '*no errors*' }).Count) { Write-Host '::error::a "no errors" line was counted as an error'; $failed = $true }
+          if (@($inf.Findings | Where-Object { $_.Id -eq 'SUP_SYNC' -and $_.Server -eq 'CM01' }).Count -ne 1) { Write-Host '::error::duplicate SUP_SYNC findings for CM01 were not merged'; $failed = $true }
+
+          # 2. TROUBLEPC01 (site ABC, SUP01, MP CM01) with the simulated site: server problems join its diagnosis
+          $out2 = Join-Path $work 'withsite'
+          $tp = Join-Path $work 'bundles\UpdateHealth_TROUBLEPC01_20990101-000000'
+          $log = & .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -InputPath $tp -SiteHealthTestData $siteJson -OutputPath $out2 -GuiTestSeconds 2 *>&1
+          $exit = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          foreach ($e in @($log | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })) { Write-Host "::error::With-site run: $($e.Exception.Message) $($e.InvocationInfo.PositionMessage)"; $failed = $true }
+          if ($exit) { Write-Host "::error::With-site run exit code $exit"; $failed = $true }
+          if (-not ($log | Where-Object { "$_" -like 'Results window test: OK*' })) { Write-Host '::error::Results window self-test (with SCCM servers tab) did not complete'; $failed = $true }
+          $aj = @(Get-ChildItem $out2 -Recurse -Filter analysis.json)[0].FullName
+          $a = Get-Content $aj -Raw | ConvertFrom-Json
+          $keys = @($a.Diagnosis | ForEach-Object { $_.Key })
+          Write-Host "   TROUBLEPC01 diagnosis with site data: $($keys -join ', ')"
+          if ($keys[0] -ne 'SITE') { Write-Host "::error::TROUBLEPC01: expected the SCCM server problem first, got $($keys[0])"; $failed = $true }
+          $hostInfra = @($a.Findings | Where-Object { $_.Area -eq 'SCCM servers' })
+          foreach ($f in $hostInfra) { Write-Host "   host finding: [$($f.Severity)] $($f.Title)" }
+          if (-not @($hostInfra | Where-Object { $_.Title -like '*WSUS*SUP01*' -or $_.Title -like "*can't reach WSUS*" }).Count) { Write-Host '::error::TROUBLEPC01 should get the WSUS-down finding for its SUP'; $failed = $true }
+          if (@($hostInfra | Where-Object { $_.Title -like '*DP01*' -or $_.Title -like '*CM02*' }).Count) { Write-Host '::error::TROUBLEPC01 got server findings that do not affect it (DP01/CM02)'; $failed = $true }
+          $fixes = @($a.RecommendedFixes | ForEach-Object { $_.Name })
+          Write-Host "   Recommended repairs: $($fixes -join ', ')"
+          foreach ($n in 'RestartBlockers', 'WindowsUpdate', 'SccmClient', 'Servicing', 'DotNet') { if ($fixes -notcontains $n) { Write-Host "::error::TROUBLEPC01 should recommend repair $n"; $failed = $true } }
+          if (-not $a.RepairCommand) { Write-Host '::error::RepairCommand missing'; $failed = $true }
+
+          # 3. Repair script: list, preview, refuse another PC's analysis, then a real Windows Update reset on this runner
+          $r = & .\Repair\Invoke-UpdateHealthRepair.ps1 -AnalysisPath $aj *>&1; $rc = $LASTEXITCODE
+          if ($rc -ne 2) { Write-Host "::error::Repair should refuse an analysis.json from another computer (exit $rc)"; $failed = $true }
+          $r = & .\Repair\Invoke-UpdateHealthRepair.ps1 -AnalysisPath $aj -Force *>&1; $rc = $LASTEXITCODE
+          $r | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0 -or -not ($r | Where-Object { "$_" -like '*-Fix Recommended*' })) { Write-Host "::error::Repair list mode failed (exit $rc)"; $failed = $true }
+          $sd = Join-Path $env:windir 'SoftwareDistribution'
+          $r = & .\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Recommended -AnalysisPath $aj -Force -WhatIf *>&1; $rc = $LASTEXITCODE
+          $r | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { Write-Host "::error::Repair -WhatIf exit $rc"; $failed = $true }
+          if (@(Get-ChildItem "$env:windir\SoftwareDistribution.bak-*" -ErrorAction SilentlyContinue).Count) { Write-Host '::error::-WhatIf changed something'; $failed = $true }
+          if (-not ($r | Where-Object { "$_" -like '*Preview*not run (-WhatIf)*' })) { Write-Host '::error::-WhatIf printed no preview'; $failed = $true }
+          $r = & .\Repair\Invoke-UpdateHealthRepair.ps1 -Fix WindowsUpdate, RestartBlockers, SccmClient -Confirm:$false *>&1; $rc = $LASTEXITCODE
+          $r | ForEach-Object { Write-Host $_ }
+          $res = @(Get-ChildItem "$env:ProgramData\UpdateHealthKit\Repair_*.json" | Sort-Object LastWriteTime -Descending)[0]
+          if (-not $res) { Write-Host '::error::Repair wrote no results file'; $failed = $true }
+          else {
+            $rj = Get-Content $res.FullName -Raw | ConvertFrom-Json
+            foreach ($st in $rj.Steps) { Write-Host "   $($st.Outcome) | $($st.Repair) | $($st.Step) | $($st.Detail)" }
+            if (@($rj.Steps | Where-Object { $_.Outcome -eq 'Failed' }).Count) { Write-Host '::error::Repair steps failed on the runner'; $failed = $true }
+            $renamed = @(Get-ChildItem "$env:windir\SoftwareDistribution.bak-*" -ErrorAction SilentlyContinue).Count
+            $skippedBusy = @($rj.Steps | Where-Object { $_.Repair -eq 'WindowsUpdate' -and $_.Outcome -eq 'Skipped' -and $_.Detail -like '*installation is in progress*' }).Count
+            if (-not $renamed -and -not $skippedBusy) { Write-Host '::error::Windows Update reset did not rename SoftwareDistribution'; $failed = $true }
+            if ((Get-Service wuauserv).Status -ne 'Running' -and -not $skippedBusy) { Write-Host '::error::wuauserv not running after the reset'; $failed = $true }
+            if (-not @($rj.Steps | Where-Object { $_.Repair -eq 'SccmClient' -and $_.Outcome -eq 'Skipped' }).Count) { Write-Host '::error::SCCM client repair should be skipped on a machine without the client'; $failed = $true }
+          }
+          New-Item -ItemType Directory -Path .\e2e-reports\with-site -Force | Out-Null
+          Copy-Item "$out2\*" .\e2e-reports\with-site -Recurse
+          Copy-Item "$out3\*" .\e2e-reports\with-site -Recurse -Force
+          $global:LASTEXITCODE = 0
+          if ($failed) { throw 'Site health / repair test failed (see errors above).' }
+
       - name: Upload sample reports from the end-to-end test
         if: always()
         uses: actions/upload-artifact@v4
@@ -253,7 +371,8 @@ jobs:
         shell: powershell
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'UpdateHealthKit'
-          New-Item -ItemType Directory -Path "$stage\Analyzer", "$stage\Collector", "$stage\Build" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\Analyzer", "$stage\Collector", "$stage\Repair", "$stage\Build" -Force | Out-Null
+          Copy-Item .\Repair\Invoke-UpdateHealthRepair.ps1 "$stage\Repair\"
           Copy-Item .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 "$stage\Analyzer\"
           Copy-Item .\Collector\Invoke-UpdateHealthCollector.ps1 "$stage\Collector\"
           Copy-Item .\Build\Build-UpdateHealthKit.ps1 "$stage\Build\"

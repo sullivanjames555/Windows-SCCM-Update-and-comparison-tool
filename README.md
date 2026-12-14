@@ -2,17 +2,19 @@
 
 Finds out why a Windows PC or server isn't getting updates from Software Center / SCCM, and what on it needs updating. It covers Windows 10, Windows 11 and Windows Server 2016, 2019, 2022 and 2025. Each host is compared only against the updates for **its own OS version, edition and architecture**.
 
-It has two parts, both plain Windows PowerShell 5.1 scripts. Nothing has to be compiled, and AppLocker treats them like any other signed script.
+It has three parts, all plain Windows PowerShell 5.1 scripts. Nothing has to be compiled, and AppLocker treats them like any other signed script.
 
 | Part | Runs on | Needs network? | What it does |
 |---|---|---|---|
 | `Collector\Invoke-UpdateHealthCollector.ps1` | The problem PC | No | Collects system, .NET (and which apps need which runtime), Windows Update, SCCM client, CCM logs and event logs into a zip |
-| `Analyzer\Invoke-UpdateHealthAnalyzer.ps1` | An admin PC with internet and SCCM access | Yes (it can also use a cache) | Compares that zip with Microsoft's latest Windows/.NET releases and your SCCM site (plus WSUS if you want), then writes an HTML + JSON report |
+| `Analyzer\Invoke-UpdateHealthAnalyzer.ps1` | An admin PC with internet and SCCM access | Yes (it can also use a cache) | Compares that zip with Microsoft's latest Windows/.NET releases and your SCCM site (plus WSUS if you want), checks the SCCM servers themselves, then writes an HTML + JSON report with the repairs it recommends |
+| `Repair\Invoke-UpdateHealthRepair.ps1` | The problem PC, after analyzing | No | Optional. Runs the recommended repairs (`-Fix`), showing the plan and asking Y/N before each one. Never restarts |
 
 ```
-Build\Build-UpdateHealthKit.ps1             signs the two scripts with your code-signing certificate
-Collector\Invoke-UpdateHealthCollector.ps1  run on each host you're evaluating
-Analyzer\Invoke-UpdateHealthAnalyzer.ps1    run on your admin PC against the collected zips
+Build\Build-UpdateHealthKit.ps1             signs the scripts with your code-signing certificate
+Collector\Invoke-UpdateHealthCollector.ps1  run on each host you're evaluating (read-only)
+Analyzer\Invoke-UpdateHealthAnalyzer.ps1    run on your admin PC against the collected zips (and/or your SCCM servers)
+Repair\Invoke-UpdateHealthRepair.ps1        optional: run on a host to apply the repairs its report recommends
 ```
 
 **Which script runs where:** run the **collector** on the host you're evaluating, and the **analyzer** on your admin PC. The collector needs no internet and no SCCM access, so it works on isolated hosts. The analyzer needs internet to fetch Microsoft's latest versions, and SCCM console rights for the SCCM checks. If a host has both, you can run both scripts on it.
@@ -155,15 +157,20 @@ You usually don't need `-SiteCode`, because the analyzer reads it from the serve
 
 It prints each attempt. If all three fail, it says which of the three ports are open or blocked from this PC. To force one method, use for example `-SccmConnection WinRM`.
 
+**Several sites:** list one SMS Provider per site, comma-separated: `-SiteServer CM01, CM02, CM03` (with a CAS, the CAS alone sees every site). Each PC is compared with the site it reports to, using the site code the collector recorded, and the SCCM server checks below cover every site.
+
 If you leave out `-SiteServer`, the analyzer still compares the PC against Microsoft's latest Windows and .NET releases and checks everything from the collected logs. It skips only the SCCM-side checks: device record, collections, deployments, maintenance windows, and whether the latest CU is in your catalog.
 
 ### All analyzer options
 
 | Parameter | What it's for | Example |
 |---|---|---|
-| `-InputPath` | Bundle zip/folder(s), see above (required) | `-InputPath C:\Bundles\PC123.zip` |
-| `-SiteServer` | SCCM SMS Provider / primary site server | `-SiteServer CM01` |
-| `-SiteCode` | Site code, only if auto-detect fails | `-SiteCode ABC` |
+| `-InputPath` | Bundle zip/folder(s), see above. Leave out to check only the SCCM servers | `-InputPath C:\Bundles\PC123.zip` |
+| `-SiteServer` | SCCM SMS Provider(s): one per site, or the CAS | `-SiteServer CM01, CM02` |
+| `-SiteCode` | Site code, only if auto-detect fails (one `-SiteServer` only) | `-SiteCode ABC` |
+| `-SkipSiteHealth` | Don't check the SCCM servers themselves (see [SCCM server health](#sccm-server-health)) | `-SkipSiteHealth` |
+| `-SiteHealthDays` | Days of status messages and server log errors to look at (default 7) | `-SiteHealthDays 14` |
+| `-NoServerLogs` | Don't read the server logs over the admin shares | `-NoServerLogs` |
 | `-SccmConnection` | `Auto` (default), `DCOM`, `WinRM` or `AdminService` (see [how it connects](#-siteserver-how-to-find-yours)) | `-SccmConnection WinRM` |
 | `-Credential` | Query SCCM as another account | `-Credential (Get-Credential CORP\sccm-reader)` |
 | `-SkipCertificateCheck` | AdminService only: accept an untrusted HTTPS certificate | `-SkipCertificateCheck` |
@@ -192,6 +199,12 @@ If you leave out `-SiteServer`, the analyzer still compares the PC against Micro
 # Firewall blocks RPC ("RPC server is unavailable"): use WinRM or the AdminService instead
 .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -InputPath C:\Bundles\PC123.zip -SiteServer CM01 -SccmConnection WinRM
 .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -InputPath C:\Bundles\PC123.zip -SiteServer CM01 -SccmConnection AdminService
+
+# Just the SCCM servers, all sites, no PCs: writes SccmInfrastructure.html
+.\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -SiteServer CM01, CM02, CM03 -Open
+
+# Several sites and a share of bundles; two weeks of server errors
+.\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -InputPath \\fileserver\it\UpdateHealth -SiteServer CM01, CM02, CM03 -SiteHealthDays 14
 
 # No SCCM access from this PC: Microsoft comparison and log checks only
 .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 -InputPath C:\Bundles\PC123.zip
@@ -282,10 +295,68 @@ It doesn't install anything, restart, or repair anything.
 
 ---
 
+## SCCM server health
+
+With `-SiteServer`, the analyzer also checks the SCCM infrastructure every PC depends on, across all the sites it can see. It writes **`SccmInfrastructure.html`** (and `.json`) next to the PC reports, linked from each report and from `index.html`, and adds an **SCCM servers** tab to the results window. Run it with only `-SiteServer` (no `-InputPath`) to check the servers on their own.
+
+What it reads from each SMS Provider:
+- **Sites:** type, version, status and parent, for every site in the hierarchy
+- **Site systems:** which server holds which role (site server, SUP, MP, DP, SQL, provider)
+- **Component status:** components in Critical or Warning since midnight
+- **Site system status:** roles in Critical/Warning, with free storage
+- **Software update point sync:** last successful sync, last error, upstream server
+- **Distribution point content:** packages that failed, are retrying or are still pending, per DP
+- **Error status messages** for the last `-SiteHealthDays` days, grouped, with their details (insertion strings). These need a DCOM or WinRM connection; the AdminService doesn't expose them efficiently.
+
+What it reads from the servers' own logs over the admin shares (needs local admin on the site systems and TCP 445; skip with `-NoServerLogs`):
+
+| Role | Logs |
+|---|---|
+| Site server (`\\server\SMS_<site>\Logs`) | wsyncmgr, WCM, WSUSCtrl, distmgr, PkgXferMgr, policypv, hman, sitecomp, smsdbmon, rcmctrl, smsexec |
+| Software update point | WSUSCtrl, SUPSetup (`<drive>$\SMS\Logs`) and WSUS `SoftwareDistribution.log` |
+| Management point | mpcontrol, MP_Location, MP_GetPolicy, MP_RegistrationManager (`SMS_CCM\Logs`) |
+| Distribution point | smsdpprov (`SMS_DP$\sms\logs`) |
+
+Errors are grouped by message, and matched against known server-side failures: WSUS down or its app pool crashing (HTTP 503), sync failing, WSUS configuration failing, SUSDB timeouts, site SQL errors, an MP not responding, disk space, content distribution failures, registration and policy errors, replication errors, access denied and certificates. Each has a fix. The report also lists every log it couldn't read and why.
+
+**How it ties back to a PC:** a server problem shows up in a PC's report and diagnosis only when it affects that PC: its own SUP, its own MP, or a site-wide problem (sync, SQL, replication, policy) in the site it reports to. The diagnosis then says *"A problem on the SCCM servers is affecting this device"*, ahead of the device-side causes, since fixing the server fixes every PC behind it.
+
+## Repairing a host (`-Fix`)
+
+The analyzer recommends repairs for each PC from its diagnosis. They are listed under **Suggested repairs** in the report's diagnosis section and in the results window, with the command to run. The repair script runs **on the problem PC**, elevated:
+
+```powershell
+# 1. Copy analysis.json from that PC's report folder to the PC (next to the kit), then:
+.\Repair\Invoke-UpdateHealthRepair.ps1 -AnalysisPath .\analysis.json                          # list what's recommended
+.\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Recommended -AnalysisPath .\analysis.json -WhatIf  # preview, changes nothing
+.\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Recommended -AnalysisPath .\analysis.json          # run, asks Y/N per repair
+
+# Or pick repairs yourself (no analysis needed, except for DotNet)
+.\Repair\Invoke-UpdateHealthRepair.ps1 -Fix WindowsUpdate, SccmClient
+.\Repair\Invoke-UpdateHealthRepair.ps1 -Fix Servicing -DismSource WIM:D:\sources\install.wim:1
+```
+
+| `-Fix` | What it does | Recommended when |
+|---|---|---|
+| `WindowsUpdate` | Stops wuauserv, BITS and cryptsvc; renames `SoftwareDistribution` and `catroot2` to `*.bak-<time>`; replaces a corrupt local `Registry.pol` and runs `gpupdate`; sets disabled update services back to Manual; starts everything; clears failed BITS jobs (not SCCM's); triggers an SCCM scan | Scans fail, Registry.pol is corrupt, update services stopped/disabled |
+| `SccmClient` | Checks WMI (salvages only if inconsistent); clears unused ccmcache content; runs CcmEval; restarts CcmExec; requests full machine policy; triggers policy, scan, deployment and app evaluation; runs `ccmrepair.exe` if the client's WMI namespace is broken | Client unhealthy, policy/registration errors, scans failing |
+| `Servicing` | Frees space (component cleanup, Delivery Optimization cache, old Windows\Temp files), then `DISM /RestoreHealth` and `sfc /scannow` (15-60 min). Skipped if a restart is already pending | Component store / CBS errors, low disk |
+| `RestartBlockers` | Turns off Fast Startup; lists what else is blocking a restart (pending reasons, running installers, signed-in users). Stops nothing | Fast Startup on |
+| `DotNet` | Uninstalls the .NET runtimes/SDKs the report marked safe **and** out of support or superseded, after checking none is loaded right now. Needs `-AnalysisPath` | Unused out-of-support .NET found |
+| `Recommended` / `All` | What the analysis recommended / every repair above | |
+
+Safety:
+- It prints the plan, then asks **Y/N for each repair** (A = yes to all). `-WhatIf` previews without asking or changing anything. `-Confirm:$false` runs unattended.
+- It **never restarts**. If a restart is needed it says so at the end. If one is already pending, restart first: the servicing repair can't run until then.
+- It refuses an `analysis.json` from a different computer (override with `-Force`).
+- Folders are renamed, not deleted, so the Windows Update reset can be undone. Delete the `.bak-*` folders once updates work.
+- Everything is logged to `C:\ProgramData\UpdateHealthKit\Repair_<PC>_<time>.log`, with the results in a matching `.json`.
+- Afterwards (and after any restart), collect and analyze again to confirm.
+
 ## Signing
 
 ```powershell
-.\Build\Build-UpdateHealthKit.ps1                          # sign both scripts with your newest code-signing cert
+.\Build\Build-UpdateHealthKit.ps1                          # sign all three scripts with your newest code-signing cert
 .\Build\Build-UpdateHealthKit.ps1 -Thumbprint 1A2B3C...      # use a specific certificate
 ```
 
@@ -385,4 +456,4 @@ Limits: apps on network shares, removable drives or folders outside the searched
 - The Windows CU check relies on Microsoft's release-information page layout. If Microsoft changes it, the report says the data was unavailable rather than guessing.
 - For a device on hotpatch, the build number may not match the monthly B build exactly. Check the hotpatch calendar.
 - Windows Server, version 23H2 (Annual Channel) and Azure Edition hotpatch builds may not line up with the monthly B builds. Check those against the hotpatch calendar.
-- **Testing:** every push is tested on a Windows Server 2025 machine by GitHub Actions. The collector runs for real. The analyzer then processes that bundle plus three edited copies: a Windows 11 24H2 PC, a Windows Server 2016 server, and a "troubled" Windows 11 PC. The troubled PC has a failed forced scan, a pending restart with Fast Startup on, a stuck msiexec, low disk, an update waiting for a maintenance window, and a mix of .NET runtimes (one an app still needs, unused out-of-support ones, a superseded patch, one in use right now, an app whose runtime is missing). The test checks that each host is compared against its own OS, that the troubled PC's diagnosis names the scan as the first cause and lists the others, and that every .NET removal verdict is the expected one. The .NET roll-forward rules are also unit-tested against the documented host behaviour. It also opens the results window, clicks through every system and closes it. The build fails on any error. Sample reports from each run are attached to it as `e2e-sample-reports`. The SCCM and WSUS checks can't be exercised there because there's no site to query.
+- **Testing:** every push is tested on a Windows Server 2025 machine by GitHub Actions. The collector runs for real. The analyzer then processes that bundle plus three edited copies: a Windows 11 24H2 PC, a Windows Server 2016 server, and a "troubled" Windows 11 PC. A simulated two-site hierarchy (WSUS down on the SUP, sync failing, SUSDB timeouts, an MP not responding, failed DP content, a second site that can't be reached) checks the SCCM server health report, that only the problems affecting the troubled PC reach its diagnosis, and its recommended repairs. The repair script is run on the build machine: list mode, `-WhatIf`, refusing another PC's analysis, and a real Windows Update reset. The troubled PC has a failed forced scan, a pending restart with Fast Startup on, a stuck msiexec, low disk, an update waiting for a maintenance window, and a mix of .NET runtimes (one an app still needs, unused out-of-support ones, a superseded patch, one in use right now, an app whose runtime is missing). The test checks that each host is compared against its own OS, that the troubled PC's diagnosis names the scan as the first cause and lists the others, and that every .NET removal verdict is the expected one. The .NET roll-forward rules are also unit-tested against the documented host behaviour. It also opens the results window, clicks through every system and closes it. The build fails on any error. Sample reports from each run are attached to it as `e2e-sample-reports`. The live SMS Provider queries, server log shares and WSUS checks can't be exercised there because there's no real site to query; the server-health logic is tested with the simulated site data instead.
