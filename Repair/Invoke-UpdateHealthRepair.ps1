@@ -519,10 +519,10 @@ if (-not $preview) {
 }
 
 Write-Host ''
-Write-Host "Plan for $Computer$(if ($preview) { ' (preview only: nothing will be changed)' }):" -ForegroundColor Cyan
+Write-Host "Plan for $Computer$(if ($preview) { ' (preview only: nothing will be changed)' } else { '' }):" -ForegroundColor Cyan
 foreach ($k in $selected) {
     $why = @($recommended | Where-Object { $_.Name -eq $k } | ForEach-Object { $_.Reason }) | Select-Object -First 1
-    Write-Host "  $k$(if ($why) { "  (recommended: $why)" })" -ForegroundColor White
+    Write-Host "  $k$(if ($why) { "  (recommended: $why)" } else { '' })" -ForegroundColor White
     foreach ($l in $Plan[$k]) { Write-Host "      $l" -ForegroundColor Gray }
 }
 Write-Host '  The computer will NOT be restarted.' -ForegroundColor Gray

@@ -1343,7 +1343,7 @@ function Invoke-SiteHealthAnalysis($Raw) {
         $row = [pscustomobject]@{ SiteCode = (js $s 'SiteCode'); Server = $srv; Role = ((js $s 'Role') -replace '^SMS ', ''); Status = $st; PercentFree = (js $s 'PercentFree'); FreeGB = $(if (jd $s 'BytesFree') { [math]::Round((jd $s 'BytesFree') / 1MB, 1) } else { $null }) }
         if ($st -eq '1' -or $st -eq '2') {
             [void]$I.SiteSystems.Add($row)
-            & $addF $(if ($st -eq '2') { 'High' } else { 'Medium' }) $row.SiteCode $srv "Site system role $($row.Role) on $srv is $(if ($st -eq '2') { 'Critical' } else { 'Warning' })" ("Site System Status reports a problem" + $(if ($row.PercentFree) { "; storage $($row.PercentFree)% free" + $(if ($row.FreeGB) { " ($($row.FreeGB) GB)" }) } else { '' }) + '.') 'Usually low disk space or the role not responding: check the server, its disk space and the role''s log.' 'SITESYS'
+            & $addF $(if ($st -eq '2') { 'High' } else { 'Medium' }) $row.SiteCode $srv "Site system role $($row.Role) on $srv is $(if ($st -eq '2') { 'Critical' } else { 'Warning' })" ("Site System Status reports a problem" + $(if ($row.PercentFree) { "; storage $($row.PercentFree)% free" + $(if ($row.FreeGB) { " ($($row.FreeGB) GB)" } else { '' }) } else { '' }) + '.') 'Usually low disk space or the role not responding: check the server, its disk space and the role''s log.' 'SITESYS'
         }
     }
     foreach ($s in (ja $Raw 'SupSync')) {
@@ -1368,7 +1368,7 @@ function Invoke-SiteHealthAnalysis($Raw) {
     }
     foreach ($g in ($dpGroups.Values | Sort-Object Server, State)) {
         [void]$I.DpContent.Add($g)
-        if ($g.State -eq '3' -or $g.State -eq '6') { & $addF 'High' $g.SiteCode $g.Server "$(Plural $g.Count 'package') failed to distribute to $($g.Server)" ("$($g.StateName): " + ($g.Packages -join ', ') + $(if ($g.Count -gt $g.Packages.Count) { ', ...' })) ($ServerSignatures | Where-Object { $_.Id -eq 'CONTENT' }).Fix 'CONTENT' }
+        if ($g.State -eq '3' -or $g.State -eq '6') { & $addF 'High' $g.SiteCode $g.Server "$(Plural $g.Count 'package') failed to distribute to $($g.Server)" ("$($g.StateName): " + ($g.Packages -join ', ') + $(if ($g.Count -gt $g.Packages.Count) { ', ...' } else { '' })) ($ServerSignatures | Where-Object { $_.Id -eq 'CONTENT' }).Fix 'CONTENT' }
         elseif ($g.State -eq '2' -or $g.State -eq '5') { & $addF 'Medium' $g.SiteCode $g.Server "$(Plural $g.Count 'package') retrying distribution to $($g.Server)" ($g.Packages -join ', ') ($ServerSignatures | Where-Object { $_.Id -eq 'CONTENT' }).Fix 'CONTENT' }
     }
     foreach ($m in $I.StatusMessages) {
@@ -3589,7 +3589,7 @@ function Build-InfraReport($Inf) {
     $rows = New-RowList
     foreach ($s in $Inf.SupSync) {
         $bad = ($s.Error -or ($null -ne $s.AgeDays -and $s.AgeDays -gt 2) -or -not $s.LastSuccess)
-        $rows.Add(@($(if ($bad) { Badge 'High' } else { Badge 'OK' }), (Enc $s.SiteCode), (Enc $s.Server), (Enc $s.Upstream), (Enc ((Fmt $s.LastSuccess) + $(if ($null -ne $s.AgeDays) { " ($($s.AgeDays) d ago)" }))), (Enc ($s.State + $(if ($s.StateTime) { ' at ' + (Fmt $s.StateTime) }))), (Enc $s.Error), (Enc $s.Catalog)))
+        $rows.Add(@($(if ($bad) { Badge 'High' } else { Badge 'OK' }), (Enc $s.SiteCode), (Enc $s.Server), (Enc $s.Upstream), (Enc ((Fmt $s.LastSuccess) + $(if ($null -ne $s.AgeDays) { " ($($s.AgeDays) d ago)" } else { '' }))), (Enc ($s.State + $(if ($s.StateTime) { ' at ' + (Fmt $s.StateTime) } else { '' }))), (Enc $s.Error), (Enc $s.Catalog)))
     }
     Write-Table @('', 'Site', 'SUP', 'Upstream', 'Last successful sync', 'Last state', 'Last error', 'Catalog') $rows 'No SUP sync status (no software update point, or not connected).'
     W '</section>'
@@ -3602,7 +3602,7 @@ function Build-InfraReport($Inf) {
 
     W '<section id="sitesys"><h2>Site system status (not OK)</h2>'
     $rows = New-RowList
-    foreach ($s in $Inf.SiteSystems) { $rows.Add(@($(if ($s.Status -eq '2') { Badge 'High' } else { Badge 'Medium' }), (Enc $s.SiteCode), (Enc $s.Server), (Enc $s.Role), (Enc $(if ($s.PercentFree) { "$($s.PercentFree)%" + $(if ($s.FreeGB) { " ($($s.FreeGB) GB)" }) })))) }
+    foreach ($s in $Inf.SiteSystems) { $rows.Add(@($(if ($s.Status -eq '2') { Badge 'High' } else { Badge 'Medium' }), (Enc $s.SiteCode), (Enc $s.Server), (Enc $s.Role), (Enc $(if ($s.PercentFree) { "$($s.PercentFree)%" + $(if ($s.FreeGB) { " ($($s.FreeGB) GB)" } else { '' }) } else { '' })))) }
     Write-Table @('Status', 'Site', 'Server', 'Role', 'Storage free') $rows 'All site system roles OK.'
     W '</section>'
 
@@ -3616,7 +3616,7 @@ function Build-InfraReport($Inf) {
     $rows = New-RowList
     foreach ($m in ($Inf.StatusMessages | Sort-Object { ji $_ 'Count' } -Descending)) {
         $id = js $m 'MessageID'
-        $rows.Add(@((Enc (js $m 'SiteCode')), (Enc (js $m 'MachineName')), (Enc (js $m 'Component')), (Enc ($id + $(if ($StatusMessageNames[$id]) { ' ' + $StatusMessageNames[$id] }))), [string](ji $m 'Count'), (Enc (Fmt (ConvertTo-DateValue (js $m 'Last')))), ('<span class="small">' + (Enc (Short (@(jae $m 'Strings') -join ' | ') 400)) + '</span>')))
+        $rows.Add(@((Enc (js $m 'SiteCode')), (Enc (js $m 'MachineName')), (Enc (js $m 'Component')), (Enc ($id + $(if ($StatusMessageNames[$id]) { ' ' + $StatusMessageNames[$id] } else { '' }))), [string](ji $m 'Count'), (Enc (Fmt (ConvertTo-DateValue (js $m 'Last')))), ('<span class="small">' + (Enc (Short (@(jae $m 'Strings') -join ' | ') 400)) + '</span>')))
     }
     Write-Table @('Site', 'Server', 'Component', 'Message ID', 'Count', 'Last', 'Details (insertion strings)') $rows 'No error status messages read (none, or connected over the AdminService).'
     W '<p class="small muted">Full text of a message: Monitoring > System Status > Status Message Queries, or right-click the component in Component Status > Show Messages.</p></section>'
@@ -3900,7 +3900,7 @@ if ($SiteServer) {
 New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
 if (($SiteServer -and -not $SkipSiteHealth) -or $SiteHealthTestData) {
     Write-Host ''
-    Write-Host "Checking the SCCM servers (last $SiteHealthDays days$(if ($NoServerLogs) { ', no server logs' }))..."
+    Write-Host "Checking the SCCM servers (last $SiteHealthDays days$(if ($NoServerLogs) { ', no server logs' } else { '' }))..."
     try {
         $siteRaw = $(if ($SiteHealthTestData) { ConvertFrom-JsonText ([System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $SiteHealthTestData).ProviderPath)) } else { Get-SiteHealthRaw $SiteHealthDays (-not $NoServerLogs) })
         $script:Infra = Invoke-SiteHealthAnalysis $siteRaw
