@@ -635,6 +635,23 @@ function Get-ExePathFromCommand([string]$Command) {
     return [pscustomobject]@{ Exe = $exe; Dll = $dll }
 }
 
+function Get-PeArch([string]$Path) {
+    # Reads the machine type from an .exe's PE header (x86 / x64 / arm64).
+    try {
+        $fs = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            if ($br.ReadUInt16() -ne 0x5A4D) { return $null }
+            $fs.Position = 0x3C; $pe = $br.ReadInt32()
+            $fs.Position = $pe
+            if ($br.ReadUInt32() -ne 0x4550) { return $null }
+            switch ($br.ReadUInt16()) { 0x14c { return 'x86' } 0x8664 { return 'x64' } 0xAA64 { return 'arm64' } default { return $null } }
+        }
+        finally { $fs.Dispose() }
+    }
+    catch { return $null }
+}
+
 function Read-RuntimeConfig([string]$Path) {
     try {
         $j = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
@@ -823,7 +840,9 @@ else {
         $ctx = @($contextRoots | Where-Object { $rc.Dir.StartsWith($_.Path.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.Context } | Select-Object -Unique)
         $rc.Kind = 'App'
         $rc.Context = ($ctx -join '; ')
-        $rc.Arch = $(if ($pf86 -and $rc.Dir.StartsWith($pf86, [StringComparison]::OrdinalIgnoreCase)) { 'x86' } else { $null })
+        # The app's own .exe (apphost) decides which runtime architecture it loads; a bare .dll runs
+        # under whichever dotnet.exe starts it, normally the native one.
+        $rc.Arch = $(if ($rc.HasExe) { Get-PeArch (Join-Path $rc.Dir "$($rc.App).exe") } else { $null })
         [void]$apps.Add($rc)
     }
     # Shared frameworks depend on Microsoft.NETCore.App; each SDK runs on a runtime

@@ -152,8 +152,8 @@ jobs:
             'DotNetDeps' = @{ Ran = $true; Seconds = 12; Truncated = $false; DirsScanned = 4200; Roots = @('C:\Program Files')
               Apps = @(
                 @{ Kind = 'App'; App = 'LegacySvc'; Path = 'C:\Program Files\Contoso\LegacySvc.runtimeconfig.json'; Context = 'Service: LegacySvc (Running)'; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '6.0.0' }); RollForward = ''; SelfContained = $false },
-                @{ Kind = 'App'; App = 'ReportApp'; Path = 'C:\Program Files\Contoso\ReportApp.runtimeconfig.json'; Context = ''; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '8.0.0' }); RollForward = ''; SelfContained = $false },
-                @{ Kind = 'App'; App = 'NewDesktopTool'; Path = 'C:\Program Files\Fabrikam\NewDesktopTool.runtimeconfig.json'; Context = ''; Frameworks = @(@{ Name = 'Microsoft.WindowsDesktop.App'; Version = '9.0.0' }); RollForward = ''; SelfContained = $false },
+                @{ Kind = 'App'; App = 'ReportApp'; Path = 'C:\Program Files\Contoso\ReportApp.runtimeconfig.json'; Context = ''; HasExe = $true; Arch = 'x64'; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '8.0.0' }); RollForward = ''; SelfContained = $false },
+                @{ Kind = 'App'; App = 'NewDesktopTool'; Path = 'C:\Program Files\Fabrikam\NewDesktopTool.runtimeconfig.json'; Context = ''; HasExe = $true; Arch = 'x64'; Frameworks = @(@{ Name = 'Microsoft.WindowsDesktop.App'; Version = '9.0.0' }); RollForward = ''; SelfContained = $false },
                 @{ Kind = 'SharedFramework'; App = 'Microsoft.AspNetCore.App 7.0.20'; Path = 'x'; Context = 'AspNetCore 7.0.20 (x64)'; Arch = 'x64'; OwnerKind = 'AspNetCore'; OwnerVersion = '7.0.20'; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '7.0.20' }); RollForward = ''; SelfContained = $false },
                 @{ Kind = 'SDK'; App = '.NET SDK 8.0.416'; Path = 'y'; Context = 'SDK 8.0.416 (x64)'; Arch = 'x64'; OwnerKind = 'SDK'; OwnerVersion = '8.0.416'; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '8.0.0' }); RollForward = ''; SelfContained = $false })
               RunningProcesses = @(@{ Name = 'ReportApp'; Pid = 5150; Path = 'C:\Program Files\Contoso\ReportApp.exe'; Root = 'C:\Program Files\dotnet'; Framework = 'Microsoft.NETCore.App'; Version = '8.0.22'; SelfContained = $false })
@@ -216,6 +216,7 @@ jobs:
                 $r8 = @($dn.Installs | Where-Object { $_.Version -eq '8.0.22' })[0]
                 if (@($r8.InUse).Count -lt 1) { Write-Host '::error::TROUBLEPC01: 8.0.22 should show ReportApp running'; $failed = $true }
                 if (@($dn.BrokenApps | Where-Object { $_.Name -eq 'NewDesktopTool' }).Count -ne 1) { Write-Host '::error::TROUBLEPC01: NewDesktopTool should be reported as missing its runtime'; $failed = $true }
+                if (-not ($a.Findings | Where-Object { $_.Severity -eq 'High' -and $_.Title -like 'NewDesktopTool*' })) { Write-Host '::error::TROUBLEPC01: missing the High finding for NewDesktopTool'; $failed = $true }
                 if (-not ($a.Findings | Where-Object { $_.Title -like '*out-of-support .NET install*can be removed*' })) { Write-Host '::error::TROUBLEPC01: missing the removable out-of-support .NET finding'; $failed = $true }
               }
             }

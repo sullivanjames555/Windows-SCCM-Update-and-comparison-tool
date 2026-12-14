@@ -1514,8 +1514,12 @@ function Invoke-AnalyzeDotNetDependencies {
         if (jb $a 'SelfContained') { continue }
         $arch = js $a 'Arch'; if (-not $arch) { $arch = $native }
         foreach ($fw in (ja $a 'Frameworks')) {
+            $ck = js $a 'Kind'
+            # A runtimeconfig with no .exe beside it and no service/IIS/task pointing at it is usually a
+            # tool or plugin inside a package folder, not something that runs on its own.
+            if ($ck -eq 'App' -and -not (jb $a 'HasExe') -and -not (js $a 'Context')) { $ck = 'Component' }
             $consumers.Add([pscustomobject]@{
-                    Name = (js $a 'App'); Kind = (js $a 'Kind'); Context = (js $a 'Context'); Path = (js $a 'Path'); Framework = (js $fw 'Name')
+                    Name = (js $a 'App'); Kind = $ck; Context = (js $a 'Context'); Path = (js $a 'Path'); Framework = (js $fw 'Name')
                     Requested = (js $fw 'Version'); RollForward = (js $a 'RollForward'); Arch = $arch; ResolvesTo = $null; Pid = $null
                     OwnerKind = (js $a 'OwnerKind'); OwnerVersion = (js $a 'OwnerVersion')
                 })
@@ -1586,6 +1590,12 @@ function Invoke-AnalyzeDotNetDependencies {
                 elseif ($it.Eol) { $it.Verdict = 'Safe to remove: out-of-support SDK and no developer tools on this machine'; $it.Recommendation = 'Remove'; $it.Severity = 'High' }
                 else { $it.Verdict = 'Safe to remove unless this machine builds .NET code (SDKs are only needed to compile)'; $it.Recommendation = 'Remove if not a build machine'; $it.Severity = 'Low' }
             }
+            elseif ($appBreaks.Count -eq 0 -and $fwBlocking.Count -gt 0 -and @($fwBlocking | Where-Object { $_.Kind -ne 'SDK' }).Count -eq 0) {
+                $sdks = @($fwBlocking | ForEach-Object { $_.Name } | Select-Object -Unique)
+                $it.Verdict = 'Needed by ' + ($sdks -join ', ') + ' (an SDK runs on the runtime it shipped with). Remove those SDKs first if nobody builds code here'
+                $it.Recommendation = 'Keep while the SDK is installed'
+                $it.Severity = $(if ($it.Eol) { 'Medium' } else { 'OK' })
+            }
             elseif ($appBreaks.Count -gt 0 -or $fwBlocking.Count -gt 0) {
                 $names = @($appBreaks + $fwBlocking | ForEach-Object { $(if ($_.Context) { "$($_.Name) [$($_.Context)]" } else { $_.Name }) } | Select-Object -Unique)
                 $it.Verdict = 'Do NOT remove: breaks ' + (@($names | Select-Object -First 6) -join ', ') + $(if ($names.Count -gt 6) { " and $($names.Count - 6) more" } else { '' })
@@ -1620,7 +1630,11 @@ function Invoke-AnalyzeDotNetDependencies {
 
     # Findings
     $broken = @($consumers | Where-Object { -not $_.ResolvesTo -and $_.Kind -ne 'Process' -and $_.Framework })
-    foreach ($b in ($broken | Select-Object -First 10)) {
+    $brokenComp = @($broken | Where-Object { $_.Kind -eq 'Component' })
+    if ($brokenComp.Count) {
+        Add-Finding 'Low' '.NET' ((Plural $brokenComp.Count '.NET tool/plugin file') + ' asks for a runtime that is not installed') (@($brokenComp | Select-Object -First 5 | ForEach-Object { "$($_.Name) needs $($_.Framework -replace '^Microsoft\.', '') $($_.Requested) ($($_.Path))" }) -join '; ') 'These have no .exe of their own and nothing on the machine was found starting them (often tools shipped inside NuGet or Visual Studio package folders). Usually nothing to do; install the runtime only if someone actually uses them.'
+    }
+    foreach ($b in ($broken | Where-Object { $_.Kind -ne 'Component' } | Select-Object -First 10)) {
         $where = $(if ($b.Context) { " ($($b.Context))" } else { '' })
         Add-Finding 'High' '.NET' "$($b.Name)$where needs $($b.Framework) $($b.Requested) but no compatible version is installed" ("Roll-forward policy: " + $(if ($b.RollForward) { $b.RollForward } else { 'Minor (default)' }) + "; looked for $($b.Arch) versions. The app will not start (or is already broken). Path: $($b.Path)") "Install the latest $($b.Framework -replace '^Microsoft\.', '') $((Get-Channel $b.Requested)) runtime ($($b.Arch)), or remove the app if it is no longer used."
     }
@@ -2700,7 +2714,7 @@ function Build-Report($Res) {
         $dd = $Res.DotNetDeps
         $scan = $dd.Scan
         W '<section id="dotnetdeps"><h2>.NET dependencies and removal safety</h2>'
-        $appCount = @($dd.Consumers | Where-Object { $_.Kind -eq 'App' } | ForEach-Object { $_.Path } | Select-Object -Unique).Count
+        $appCount = @($dd.Consumers | Where-Object { $_.Kind -eq 'App' -or $_.Kind -eq 'Component' } | ForEach-Object { $_.Path } | Select-Object -Unique).Count
         W ('<p>Searched ' + (Enc (js $scan 'DirsScanned')) + ' folders in ' + (Enc (js $scan 'Seconds')) + ' s' + $(if (jb $scan 'Truncated') { ' <b>(time limit reached; results may be incomplete)</b>' } else { '' }) + ": $appCount framework-dependent app(s), " + @($dd.Consumers | Where-Object { $_.Kind -eq 'Process' }).Count + ' running .NET process(es) using shared runtimes' + $(if ($dd.Broken.Count) { ', <b>' + $dd.Broken.Count + ' app(s) that cannot find their runtime</b>' } else { '' }) + '.</p>')
         $rows = New-RowList
         foreach ($it in ($dd.Items | Sort-Object @{ Expression = { @('Runtime', 'AspNetCore', 'WindowsDesktop', 'SDK').IndexOf($_.Kind) } }, @{ Expression = { ConvertTo-Ver $_.Version }; Descending = $true })) {
