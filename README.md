@@ -6,7 +6,7 @@ It has two parts, both plain Windows PowerShell 5.1 scripts. Nothing has to be c
 
 | Part | Runs on | Needs network? | What it does |
 |---|---|---|---|
-| `Collector\Invoke-UpdateHealthCollector.ps1` | The problem PC | No | Collects system, .NET, Windows Update, SCCM client, CCM logs and event logs into a zip |
+| `Collector\Invoke-UpdateHealthCollector.ps1` | The problem PC | No | Collects system, .NET (and which apps need which runtime), Windows Update, SCCM client, CCM logs and event logs into a zip |
 | `Analyzer\Invoke-UpdateHealthAnalyzer.ps1` | An admin PC with internet and SCCM access | Yes (it can also use a cache) | Compares that zip with Microsoft's latest Windows/.NET releases and your SCCM site (plus WSUS if you want), then writes an HTML + JSON report |
 
 ```
@@ -221,6 +221,10 @@ Run from an **elevated** Windows PowerShell on the problem PC. All parameters ar
 | `-NoZip` | Leave the folder only, no zip | `-NoZip` |
 | `-SkipProbe` | Don't force the SCCM check-in (see below) | `-SkipProbe` |
 | `-ProbeMinutes` | How long to watch the forced check-in, 1-30 (default 5) | `-ProbeMinutes 10` |
+| `-DotNetScanPath` | Extra folders to search for .NET apps (so their runtimes aren't reported as removable) | `-DotNetScanPath D:\Apps, E:\Services` |
+| `-DotNetScanAllDrives` | Search every fixed drive for .NET apps (slower; still bounded by the time limit) | `-DotNetScanAllDrives` |
+| `-DotNetScanSeconds` | Time limit for the .NET app search, 30-3600 (default 240) | `-DotNetScanSeconds 600` |
+| `-SkipDotNetScan` | Don't look for .NET dependencies (no removal verdicts in the report) | `-SkipDotNetScan` |
 
 ### Collector examples
 
@@ -233,6 +237,9 @@ Run from an **elevated** Windows PowerShell on the problem PC. All parameters ar
 
 # Fully offline missing-update scan (download wsusscn2.cab on an online PC first and copy it alongside)
 .\Collector\Invoke-UpdateHealthCollector.ps1 -ScanCabPath E:\wsusscn2.cab
+
+# App server with software on D:, so .NET removal verdicts see those apps too
+.\Collector\Invoke-UpdateHealthCollector.ps1 -DotNetScanPath D:\Apps -DotNetScanSeconds 600
 
 # Write the bundle straight to a share; run the same line on several hosts, then analyze the share
 .\Collector\Invoke-UpdateHealthCollector.ps1 -OutputPath \\fileserver\it\UpdateHealth
@@ -254,6 +261,7 @@ It doesn't install anything, restart, or repair anything.
 **What it collects**
 - **System:** OS, edition, version and build.UBR, architecture (x64/ARM64/x86), model, BIOS, disk space, uptime, pending restart (CBS, WU, file renames, CCM), time sync, proxy, Secure Boot certificate status
 - **.NET:** Framework 4.x release, 3.5, plus every .NET Runtime, ASP.NET Core, Desktop Runtime and SDK (x64, x86, and x64-on-ARM64)
+- **.NET dependencies** (skip with `-SkipDotNetScan`): every framework-dependent .NET app it can find and the runtime each asks for (its `*.runtimeconfig.json`, including the roll-forward setting). It searches Program Files, ProgramData, `inetpub` and every IIS site folder, the folders of Windows services and non-Microsoft scheduled tasks (including `dotnet.exe something.dll` services), per-user Programs and .NET global tools, plus `-DotNetScanPath`. It also records which runtime each running .NET process has loaded, which runtimes the SDKs and ASP.NET/Desktop runtimes themselves need, installer dependency records (for example Visual Studio owning a runtime), the Programs and Features uninstall commands, Visual Studio / Build Tools presence, and apps still configured for .NET Framework 2.0/3.5. Reading only; nothing is removed.
 - **Windows Update:** agent version, related services, WSUS/WUfB/MDM policies, Registry.pol health, hotfixes, the full WUA history (including which installs came from CcmExec, i.e. Software Center), an optional WUA scan, SoftwareDistribution size, optional DISM CheckHealth
 - **SCCM client:** version, GUID, site, MP, SUP (CCM_UpdateSource), Software Updates client settings, cache, the client's own scan results (CCM_UpdateStatus), Software Center updates and apps with state and errors, maintenance windows, CCMEval, co-management
 - **CCM logs:** about 27 logs parsed for errors, warnings and known failure signatures (scan failures, GPO conflict, WUA source errors, content/DP problems, MP communication, certificates, registration, maintenance windows, AppLocker blocks, WMI). Raw copies are included along with ccmsetup.log, CBS.log and dism.log.
@@ -335,7 +343,25 @@ The diagnosis appears at the top of the HTML report ("Most likely reason it isn'
 2. **Findings:** ranked Critical to Low, each with a detail line and a recommended fix
 3. **Missing updates**, merged from the WUA scan, the SCCM client scan, Software Center and the site
 4. **Recent installs**, merged from WUA history (Software Center vs. Windows Update), Software Center apps, MSI events and servicing events
-5. Software Center, SCCM client (signatures, CCMEval, log errors), SCCM server view, Windows Update, .NET, event highlights, system/network, and data sources
+5. **.NET dependencies and removal safety:** one row per installed .NET runtime/SDK with its support status, which apps use it, whether something has it loaded right now, who installed it, a verdict, and the uninstall command. A second table lists every .NET app found, the runtime it asks for, and the exact installed version it will run on (or that it can't start).
+6. Software Center, SCCM client (signatures, CCMEval, log errors), SCCM server view, Windows Update, .NET, event highlights, system/network, and data sources
+
+### How .NET removal verdicts work
+
+.NET apps don't need the exact version they were built for. The .NET host picks an installed version using the app's *roll-forward* setting: by default the newest patch of the same major.minor, or failing that the next higher minor in the same major (never a different major unless the app says `Major`/`LatestMajor`). The analyzer applies the same rules to work out which installed version each app actually runs on, then re-runs them with each runtime taken away:
+
+| Verdict | Meaning |
+|---|---|
+| **Remove** / Safe to remove: nothing found that uses it | No app, service, IIS site, task, SDK or running process resolves to it |
+| **Remove (superseded by X)** | A newer patch of the same version is installed and everything already uses that |
+| Safe to remove: its apps roll forward to another installed version | Apps use it today but would start on another installed version |
+| Safe to remove together with ASP.NET Core / Desktop Runtime X | Only the matching ASP.NET Core / Desktop runtime needs it, and that one is unused too |
+| **Do NOT remove: breaks ...** | Names the apps that would stop starting. For an out-of-support runtime the recommendation is "upgrade those apps, then remove" |
+| SDK: safe unless this machine builds .NET code | SDKs are only needed to compile. With Visual Studio / Build Tools installed, remove them only through the Visual Studio Installer |
+
+Each row gives the Programs and Features uninstall command (quiet version when there is one) and the equivalent [.NET Uninstall Tool](https://learn.microsoft.com/dotnet/core/additional-tools/uninstall-tool) command. Run `dotnet-core-uninstall dry-run ...` first.
+
+Limits: apps on network shares, removable drives or folders outside the searched ones aren't seen unless you collect with `-DotNetScanPath` or `-DotNetScanAllDrives`, and the report says when the time limit cut the search short. Self-contained apps carry their own runtime and don't depend on installed ones. `DOTNET_ROLL_FORWARD` environment overrides aren't modelled. For .NET Framework 3.5 it can only see apps that ship an `.exe.config` asking for v2.0, so "nothing found" there is a hint, not proof. Test removals on one machine first.
 
 ---
 
@@ -359,4 +385,4 @@ The diagnosis appears at the top of the HTML report ("Most likely reason it isn'
 - The Windows CU check relies on Microsoft's release-information page layout. If Microsoft changes it, the report says the data was unavailable rather than guessing.
 - For a device on hotpatch, the build number may not match the monthly B build exactly. Check the hotpatch calendar.
 - Windows Server, version 23H2 (Annual Channel) and Azure Edition hotpatch builds may not line up with the monthly B builds. Check those against the hotpatch calendar.
-- **Testing:** every push is tested on a Windows Server 2025 machine by GitHub Actions. The collector runs for real. The analyzer then processes that bundle plus three edited copies: a Windows 11 24H2 PC, a Windows Server 2016 server, and a "troubled" Windows 11 PC. The troubled PC has a failed forced scan, a pending restart with Fast Startup on, a stuck msiexec, low disk, and an update waiting for a maintenance window. The test checks that each host is compared against its own OS, and that the troubled PC's diagnosis names the scan as the first cause and lists the others. It also opens the results window, clicks through every system and closes it. The build fails on any error. Sample reports from each run are attached to it as `e2e-sample-reports`. The SCCM and WSUS checks can't be exercised there because there's no site to query.
+- **Testing:** every push is tested on a Windows Server 2025 machine by GitHub Actions. The collector runs for real. The analyzer then processes that bundle plus three edited copies: a Windows 11 24H2 PC, a Windows Server 2016 server, and a "troubled" Windows 11 PC. The troubled PC has a failed forced scan, a pending restart with Fast Startup on, a stuck msiexec, low disk, an update waiting for a maintenance window, and a mix of .NET runtimes (one an app still needs, unused out-of-support ones, a superseded patch, one in use right now, an app whose runtime is missing). The test checks that each host is compared against its own OS, that the troubled PC's diagnosis names the scan as the first cause and lists the others, and that every .NET removal verdict is the expected one. The .NET roll-forward rules are also unit-tested against the documented host behaviour. It also opens the results window, clicks through every system and closes it. The build fails on any error. Sample reports from each run are attached to it as `e2e-sample-reports`. The SCCM and WSUS checks can't be exercised there because there's no site to query.

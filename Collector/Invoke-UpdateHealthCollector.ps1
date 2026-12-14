@@ -51,6 +51,21 @@
     re-sends update compliance state, then watches the client logs for up to -ProbeMinutes to see
     whether the client can get policy, scan against the SUP and evaluate deployments right now.
     The result (succeeded / failed with error / no result) is part of the analysis.
+.PARAMETER SkipDotNetScan
+    Don't look for .NET dependencies. By default the collector finds every framework-dependent .NET
+    app (its *.runtimeconfig.json says which runtime it needs) in Program Files, ProgramData,
+    inetpub and IIS site folders, Windows service and scheduled-task folders, per-user Programs and
+    .NET global tools, plus -DotNetScanPath. It also records .NET processes running right now, the
+    installer's dependency records (e.g. Visual Studio depending on a runtime), the uninstall
+    commands, and apps still configured for .NET Framework 2.0/3.5. The analyzer uses this to say
+    which .NET runtimes/SDKs can be removed without breaking anything.
+.PARAMETER DotNetScanPath
+    Extra folders to search for .NET apps, e.g. -DotNetScanPath D:\Apps, E:\Services
+.PARAMETER DotNetScanAllDrives
+    Also search every fixed drive (slower; bounded by -DotNetScanSeconds). Use on app servers where
+    software lives outside Program Files.
+.PARAMETER DotNetScanSeconds
+    Time limit for the .NET app search (default 240). The report says if the limit was reached.
 .PARAMETER ProbeMinutes
     How long to watch the forced check-in (1-30, default 5). It stops early once the scan has
     finished and the deployment evaluation has had time to run.
@@ -67,6 +82,12 @@
     .\Collector\Invoke-UpdateHealthCollector.ps1 -Days 60 -RunDismCheck
 
     60 days of history plus a read-only component store health check.
+
+.EXAMPLE
+    .\Collector\Invoke-UpdateHealthCollector.ps1 -DotNetScanPath D:\Apps, D:\Services
+
+    Also searches D:\Apps and D:\Services for .NET apps, so their runtimes are not reported as
+    removable. Use -DotNetScanAllDrives to search every fixed drive.
 
 .EXAMPLE
     .\Collector\Invoke-UpdateHealthCollector.ps1 -ScanCabPath E:\wsusscn2.cab
@@ -99,7 +120,11 @@ param(
     [switch]$SkipConnectivityTests,
     [switch]$NoZip,
     [switch]$SkipProbe,
-    [ValidateRange(1, 30)][int]$ProbeMinutes = 5
+    [ValidateRange(1, 30)][int]$ProbeMinutes = 5,
+    [switch]$SkipDotNetScan,
+    [string[]]$DotNetScanPath,
+    [switch]$DotNetScanAllDrives,
+    [ValidateRange(30, 3600)][int]$DotNetScanSeconds = 240
 )
 
 $ErrorActionPreference = 'Continue'
@@ -589,6 +614,259 @@ try {
     $DotNet.Installs = @($installs)
 }
 catch { Add-SectionError 'DotNet' $_ }
+
+#endregion
+
+#region .NET dependencies -----------------------------------------------------------------
+# Which apps need which .NET runtime, so the analyzer can tell what is safe to remove.
+
+function Get-ExePathFromCommand([string]$Command) {
+    # Extracts the executable (and, for "dotnet.exe app.dll", the dll) from a service/task command line.
+    if (-not $Command) { return $null }
+    $cmd = [Environment]::ExpandEnvironmentVariables($Command.Trim())
+    $exe = $null; $rest = ''
+    if ($cmd.StartsWith('"')) { $end = $cmd.IndexOf('"', 1); if ($end -gt 1) { $exe = $cmd.Substring(1, $end - 1); $rest = $cmd.Substring($end + 1) } }
+    else { $m = [regex]::Match($cmd, '^(.+?\.(exe|dll))(\s|$)', 'IgnoreCase'); if ($m.Success) { $exe = $m.Groups[1].Value; $rest = $cmd.Substring($m.Length) } }
+    $dll = $null
+    if ($exe -and (Split-Path $exe -Leaf) -match '^dotnet(\.exe)?$') {
+        $m2 = [regex]::Match($rest, '"?([^"]+?\.dll)"?(\s|$)', 'IgnoreCase')
+        if ($m2.Success) { $dll = [Environment]::ExpandEnvironmentVariables($m2.Groups[1].Value) }
+    }
+    return [pscustomobject]@{ Exe = $exe; Dll = $dll }
+}
+
+function Read-RuntimeConfig([string]$Path) {
+    try {
+        $j = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
+        $ro = $j.runtimeOptions
+        if (-not $ro) { return $null }
+        $fws = New-Object System.Collections.ArrayList
+        if ($ro.framework) { [void]$fws.Add($ro.framework) }
+        foreach ($f in @($ro.frameworks)) { if ($f) { [void]$fws.Add($f) } }
+        $rf = [string]$ro.rollForward
+        if (-not $rf -and $null -ne $ro.rollForwardOnNoCandidateFx) { $rf = @('LatestPatch', 'Minor', 'Major')[[int]$ro.rollForwardOnNoCandidateFx] }
+        $name = (Split-Path $Path -Leaf) -replace '\.runtimeconfig\.json$', ''
+        $dir = Split-Path $Path -Parent
+        return [ordered]@{
+            App = $name; Path = $Path; Dir = $dir
+            HasExe = (Test-Path -LiteralPath (Join-Path $dir "$name.exe"))
+            Frameworks = @($fws | ForEach-Object { [ordered]@{ Name = [string]$_.name; Version = [string]$_.version } })
+            RollForward = $rf
+            SelfContained = (@($ro.includedFrameworks).Count -gt 0 -and $null -ne $ro.includedFrameworks)
+            Tfm = [string]$ro.tfm
+        }
+    }
+    catch { return $null }
+}
+
+$DotNetDeps = [ordered]@{ Ran = $false; SkippedReason = $null }
+if ($SkipDotNetScan) { $DotNetDeps.SkippedReason = 'Skipped with -SkipDotNetScan' }
+else {
+    Write-Step ".NET dependencies (apps, services, IIS, scheduled tasks, running processes; up to $DotNetScanSeconds s)"
+    $depWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $DotNetDeps.Ran = $true
+    $pf64 = $env:ProgramW6432; if (-not $pf64) { $pf64 = $env:ProgramFiles }
+    $pf86 = ${env:ProgramFiles(x86)}
+    $dotnetInstallRoots = @((Join-Path $pf64 'dotnet'), (Join-Path $pf64 'dotnet\x64')) + $(if ($pf86) { @(Join-Path $pf86 'dotnet') } else { @() })
+
+    # Every installed program (key -> name) so installer dependents can be named
+    $arpNames = @{}
+    $uninst = New-Object System.Collections.ArrayList
+    $devTools = New-Object System.Collections.ArrayList
+    foreach ($root in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')) {
+        foreach ($k in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+            $pr = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $pr -or -not $pr.DisplayName) { continue }
+            $arpNames[$k.PSChildName] = [string]$pr.DisplayName
+            $dn = [string]$pr.DisplayName
+            if ($dn -match '^Microsoft (\.NET|ASP\.NET|Windows Desktop Runtime)|\.NET (Core )?(Runtime|SDK|Host)|Windows Server Hosting|Hosting Bundle') {
+                [void]$uninst.Add([ordered]@{
+                        DisplayName = $dn; DisplayVersion = [string]$pr.DisplayVersion; Publisher = [string]$pr.Publisher; InstallDate = [string]$pr.InstallDate
+                        UninstallString = [string]$pr.UninstallString; QuietUninstallString = [string]$pr.QuietUninstallString
+                        SystemComponent = $pr.SystemComponent; KeyName = $k.PSChildName; Wow64 = ($root -like '*WOW6432Node*')
+                    })
+            }
+            if ($dn -match '^(Visual Studio|Microsoft Visual Studio) .*(20\d\d|Build Tools)|^Visual Studio Build Tools|^JetBrains Rider') {
+                [void]$devTools.Add([ordered]@{ DisplayName = $dn; DisplayVersion = [string]$pr.DisplayVersion })
+            }
+        }
+    }
+    $DotNetDeps.UninstallEntries = @($uninst)
+    $DotNetDeps.DevTools = @($devTools | Sort-Object { $_.DisplayName } -Unique)
+
+    # Installer dependency records: products that installed (and rely on) a .NET runtime
+    $instDeps = New-Object System.Collections.ArrayList
+    foreach ($k in @(Get-ChildItem -LiteralPath 'HKLM:\SOFTWARE\Classes\Installer\Dependencies' -ErrorAction SilentlyContinue)) {
+        if ($k.PSChildName -notmatch 'NetCore|NETCore|AspNetCore|WindowsDesktop|DotNet|dotnet|Hosting|SharedFramework|SharedHost') { continue }
+        $depKey = Join-Path $k.PSPath 'Dependents'
+        $ids = @(Get-ChildItem -LiteralPath $depKey -ErrorAction SilentlyContinue | ForEach-Object { $_.PSChildName })
+        if ($ids.Count -eq 0) { continue }
+        $pr = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+        [void]$instDeps.Add([ordered]@{
+                ProviderKey = $k.PSChildName; DisplayName = [string]$pr.DisplayName; Version = [string]$pr.Version
+                Dependents = @($ids | ForEach-Object {
+                        $nm = $arpNames[$_]
+                        [ordered]@{ Id = $_; Name = $nm; IsDotNet = ([string]$nm -match '\.NET|ASP\.NET|Desktop Runtime|Hosting|dotnet') }
+                    })
+            })
+    }
+    $DotNetDeps.InstallerDependents = @($instDeps)
+
+    # Where apps live: IIS sites, services, scheduled tasks
+    $contextRoots = New-Object System.Collections.ArrayList   # @{ Path; Context }
+    $appcmd = Join-Path $env:windir 'System32\inetsrv\appcmd.exe'
+    $iis = New-Object System.Collections.ArrayList
+    if (Test-Path -LiteralPath $appcmd) {
+        try {
+            [xml]$vx = (& $appcmd list vdir /xml 2>$null) -join "`n"
+            foreach ($vd in @($vx.appcmd.VDIR)) {
+                $pp = [Environment]::ExpandEnvironmentVariables([string]$vd.physicalPath)
+                if (-not $pp) { continue }
+                [void]$iis.Add([ordered]@{ Name = [string]$vd.'VDIR.NAME'; Path = $pp })
+                [void]$contextRoots.Add(@{ Path = $pp; Context = 'IIS: ' + [string]$vd.'VDIR.NAME' })
+            }
+        }
+        catch { Add-SectionError 'DotNetDeps.IIS' $_ }
+        $DotNetDeps.AspNetCoreModule = (Test-Path -LiteralPath (Join-Path $env:windir 'System32\inetsrv\aspnetcorev2.dll'))
+    }
+    $DotNetDeps.IisPaths = @($iis)
+    $extraDlls = New-Object System.Collections.ArrayList
+    foreach ($svc in @(Get-CimSafe -ClassName Win32_Service)) {
+        $cp = Get-ExePathFromCommand ([string]$svc.PathName)
+        if (-not $cp -or -not $cp.Exe) { continue }
+        $target = $(if ($cp.Dll) { $cp.Dll } else { $cp.Exe })
+        $dir = Split-Path $target -Parent
+        if (-not $dir -or $dir -like "$env:windir*") { continue }
+        [void]$contextRoots.Add(@{ Path = $dir; Context = "Service: $($svc.Name) ($($svc.State))" })
+        if ($cp.Dll) { [void]$extraDlls.Add($cp.Dll) }
+    }
+    try {
+        foreach ($t in @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike '\Microsoft\*' })) {
+            foreach ($a in @($t.Actions)) {
+                if (-not $a.Execute) { continue }
+                $cp = Get-ExePathFromCommand (('"' + $a.Execute.Trim('"') + '" ') + [string]$a.Arguments)
+                if (-not $cp -or -not $cp.Exe) { continue }
+                $target = $(if ($cp.Dll) { $cp.Dll } else { $cp.Exe })
+                $dir = Split-Path $target -Parent
+                if (-not $dir -or $dir -like "$env:windir*") { continue }
+                [void]$contextRoots.Add(@{ Path = $dir; Context = "Scheduled task: $($t.TaskPath)$($t.TaskName)" })
+            }
+        }
+    }
+    catch { }
+
+    # Folders to search
+    $scanRoots = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($pf64, $pf86, $env:ProgramData, (Join-Path $env:SystemDrive 'inetpub'))) { if ($r) { $scanRoots.Add($r) } }
+    foreach ($u in @(Get-ChildItem -LiteralPath (Join-Path $env:SystemDrive 'Users') -Directory -ErrorAction SilentlyContinue)) {
+        foreach ($sub in @('AppData\Local\Programs', '.dotnet\tools')) { $scanRoots.Add((Join-Path $u.FullName $sub)) }
+    }
+    foreach ($c in $contextRoots) { $scanRoots.Add($c.Path) }
+    foreach ($x in @($DotNetScanPath)) { if ($x) { $scanRoots.Add($x) } }
+    if ($DotNetScanAllDrives) { foreach ($d in @(Get-CimSafe -ClassName Win32_LogicalDisk -Filter 'DriveType=3')) { $scanRoots.Add($d.DeviceID + '\') } }
+
+    $skipNames = @('WindowsApps', 'WinSxS', '$Recycle.Bin', 'System Volume Information', 'node_modules', '.git', 'Package Cache',
+        'Windows', 'Temp', 'INetCache', 'Microsoft\Windows', 'servicing', 'assembly')
+    $deadline = (Get-Date).AddSeconds($DotNetScanSeconds)
+    $found = New-Object System.Collections.Generic.List[string]
+    $net2Configs = New-Object System.Collections.ArrayList
+    $visited = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $dirCount = 0; $truncated = $false
+    $stack = New-Object System.Collections.Generic.Stack[object]
+    foreach ($r in ($scanRoots | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $r -PathType Container)) { continue }
+        $stack.Push(@{ P = ((Resolve-Path -LiteralPath $r).ProviderPath.TrimEnd('\') + '\'); D = 0 })
+    }
+    while ($stack.Count -gt 0) {
+        if ((Get-Date) -gt $deadline) { $truncated = $true; break }
+        $item = $stack.Pop()
+        $dirPath = $item.P.TrimEnd('\')
+        if ($dirPath.Length -le 2) { $dirPath = $item.P }
+        if (-not $visited.Add($dirPath)) { continue }
+        $inDotnetRoot = $false
+        foreach ($dr in $dotnetInstallRoots) { if ($dirPath.StartsWith($dr, [StringComparison]::OrdinalIgnoreCase)) { $inDotnetRoot = $true; break } }
+        if ($inDotnetRoot) { continue }
+        $dirCount++
+        try {
+            foreach ($f in [System.IO.Directory]::GetFiles($dirPath, '*.runtimeconfig.json')) { if ($f -notlike '*.runtimeconfig.dev.json') { $found.Add($f) } }
+            foreach ($f in [System.IO.Directory]::GetFiles($dirPath, '*.exe.config')) {
+                try {
+                    if ((New-Object System.IO.FileInfo($f)).Length -gt 262144) { continue }
+                    $t = [System.IO.File]::ReadAllText($f)
+                    if ($t -match 'supportedRuntime\s+version\s*=\s*"v2\.0' -and $t -notmatch 'supportedRuntime\s+version\s*=\s*"v4\.') { [void]$net2Configs.Add($f) }
+                }
+                catch { }
+            }
+            if ($item.D -ge 9) { continue }
+            foreach ($sd in [System.IO.Directory]::GetDirectories($dirPath)) {
+                $leaf = [System.IO.Path]::GetFileName($sd)
+                if ($skipNames -contains $leaf) { continue }
+                try { if (([System.IO.File]::GetAttributes($sd) -band [System.IO.FileAttributes]::ReparsePoint)) { continue } } catch { continue }
+                $stack.Push(@{ P = $sd; D = $item.D + 1 })
+            }
+        }
+        catch { }
+    }
+    foreach ($dll in $extraDlls) {
+        $rc = [System.IO.Path]::ChangeExtension($dll, $null).TrimEnd('.') + '.runtimeconfig.json'
+        if (Test-Path -LiteralPath $rc) { $found.Add($rc) }
+    }
+
+    $apps = New-Object System.Collections.ArrayList
+    $seenRc = @{}
+    foreach ($rcPath in $found) {
+        if ($seenRc.ContainsKey($rcPath)) { continue }
+        $seenRc[$rcPath] = $true
+        $rc = Read-RuntimeConfig $rcPath
+        if (-not $rc) { continue }
+        if ($rc.Frameworks.Count -eq 0 -and -not $rc.SelfContained) { continue }
+        $ctx = @($contextRoots | Where-Object { $rc.Dir.StartsWith($_.Path.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.Context } | Select-Object -Unique)
+        $rc.Kind = 'App'
+        $rc.Context = ($ctx -join '; ')
+        $rc.Arch = $(if ($pf86 -and $rc.Dir.StartsWith($pf86, [StringComparison]::OrdinalIgnoreCase)) { 'x86' } else { $null })
+        [void]$apps.Add($rc)
+    }
+    # Shared frameworks depend on Microsoft.NETCore.App; each SDK runs on a runtime
+    foreach ($inst in @($DotNet.Installs)) {
+        if (-not $inst.Path -or -not (Test-Path -LiteralPath $inst.Path)) { continue }
+        $rcFile = Join-Path $inst.Path $(if ($inst.Kind -eq 'SDK') { 'dotnet.runtimeconfig.json' } else { "$($inst.Name).runtimeconfig.json" })
+        if (Test-Path -LiteralPath $rcFile) {
+            $rc = Read-RuntimeConfig $rcFile
+            if (-not $rc) { continue }
+            $rc.Kind = $(if ($inst.Kind -eq 'SDK') { 'SDK' } else { 'SharedFramework' })
+            $rc.App = $(if ($inst.Kind -eq 'SDK') { ".NET SDK $($inst.Version)" } else { "$($inst.Name) $($inst.Version)" })
+            $rc.Context = "$($inst.Kind) $($inst.Version) ($($inst.Architecture))"
+            $rc.Arch = $inst.Architecture
+            $rc.OwnerKind = $inst.Kind; $rc.OwnerVersion = $inst.Version
+            [void]$apps.Add($rc)
+        }
+    }
+    $DotNetDeps.Apps = @($apps)
+
+    # .NET processes running right now (which runtime they actually loaded)
+    $procs = New-Object System.Collections.ArrayList
+    foreach ($pr in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $mods = $null
+        try { $mods = $pr.Modules } catch { continue }
+        $loaded = @($mods | Where-Object { $_.FileName -match '\\shared\\(Microsoft\.(NETCore|AspNetCore|WindowsDesktop)\.App)\\(\d+\.\d+\.\d+[^\\]*)\\' } |
+                ForEach-Object { $null = $_.FileName -match '^(.*)\\shared\\(Microsoft\.(NETCore|AspNetCore|WindowsDesktop)\.App)\\(\d+\.\d+\.\d+[^\\]*)\\'; "$($Matches[1])|$($Matches[2])|$($Matches[4])" } | Select-Object -Unique)
+        $selfContained = (-not $loaded.Count) -and (@($mods | Where-Object { $_.ModuleName -eq 'coreclr.dll' }).Count -gt 0)
+        if ($loaded.Count -eq 0 -and -not $selfContained) { continue }
+        $path = $null; try { $path = $pr.Path } catch { }
+        foreach ($l in $loaded) {
+            $bits = $l.Split('|')
+            [void]$procs.Add([ordered]@{ Name = $pr.Name; Pid = $pr.Id; Path = $path; Root = $bits[0]; Framework = $bits[1]; Version = $bits[2]; SelfContained = $false })
+        }
+        if ($selfContained) { [void]$procs.Add([ordered]@{ Name = $pr.Name; Pid = $pr.Id; Path = $path; Root = $null; Framework = $null; Version = $null; SelfContained = $true }) }
+    }
+    $DotNetDeps.RunningProcesses = @($procs)
+    $DotNetDeps.Net35Consumers = @($net2Configs | Select-Object -First 200)
+    $DotNetDeps.Roots = @($scanRoots | Select-Object -Unique)
+    $DotNetDeps.DirsScanned = $dirCount
+    $DotNetDeps.Truncated = $truncated
+    $DotNetDeps.Seconds = [int]$depWatch.Elapsed.TotalSeconds
+    Write-Host ("    {0} .NET apps/frameworks found, {1} .NET processes running, {2} folders searched in {3}s{4}" -f $apps.Count, $procs.Count, $dirCount, $DotNetDeps.Seconds, $(if ($truncated) { ' (time limit reached)' } else { '' }))
+}
 
 #endregion
 
@@ -1403,6 +1681,7 @@ $Bundle = [ordered]@{
     SecureBoot     = $SecureBoot
     Network        = $Network
     DotNet         = $DotNet
+    DotNetDeps     = $DotNetDeps
     WindowsUpdate  = $WU
     Sccm           = $Sccm
     Diagnostics    = $Diag

@@ -50,6 +50,38 @@ jobs:
           }
           if ($bad) { throw "$bad query translation test(s) failed" }
 
+      - name: Unit-test .NET roll-forward resolution
+        shell: powershell
+        run: |
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1).Path, [ref]$null, [ref]$null)
+          foreach ($name in 'ConvertTo-Ver', 'Test-Preview', 'Compare-Ver', 'Resolve-DotNetFramework') {
+            $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true) | Select-Object -First 1
+            if (-not $fn) { throw "function $name not found" }
+            . ([scriptblock]::Create($fn.Extent.Text))
+          }
+          $cases = @(
+            @('6.0.0', '', @('6.0.5', '6.0.36', '8.0.1'), '6.0.36'),
+            @('6.0.0', 'Minor', @('6.1.2', '6.1.5', '6.2.0'), '6.1.5'),
+            @('6.0.0', '', @('8.0.1'), $null),
+            @('6.0.0', 'Major', @('8.0.1', '8.0.5', '9.0.0'), '8.0.5'),
+            @('6.0.0', 'LatestMajor', @('6.0.36', '8.0.5', '9.0.0'), '9.0.0'),
+            @('8.0.0', 'LatestMinor', @('8.0.3', '8.1.0', '9.0.0'), '8.1.0'),
+            @('8.0.0', 'LatestPatch', @('8.0.3', '8.1.0'), '8.0.3'),
+            @('8.0.10', 'Disable', @('8.0.10', '8.0.22'), '8.0.10'),
+            @('8.0.10', 'Disable', @('8.0.22'), $null),
+            @('8.0.10', '', @('8.0.5'), $null),
+            @('8.0.0', '', @('8.0.0-preview.1', '8.0.3'), '8.0.3'),
+            @('9.0.0', '', @('9.0.0-rc.2.24473.5'), $null),
+            @('9.0.0-rc.2.24473.5', '', @('9.0.0-rc.2.24473.5'), '9.0.0-rc.2.24473.5')
+          )
+          $bad = 0
+          foreach ($c in $cases) {
+            $got = Resolve-DotNetFramework $c[0] $c[1] $c[2]
+            if ($got -ne $c[3]) { Write-Host "::error::requested $($c[0]) rollForward '$($c[1])' from [$($c[2] -join ', ')]: expected '$($c[3])', got '$got'"; $bad++ }
+            else { Write-Host "OK  $($c[0]) [$($c[1])] -> $got" }
+          }
+          if ($bad) { throw "$bad roll-forward test(s) failed" }
+
       - name: End-to-end test (collector -> analyzer -> results window)
         shell: powershell
         run: |
@@ -59,7 +91,7 @@ jobs:
           New-Item -ItemType Directory -Path $bundles -Force | Out-Null
 
           # 1. Real collection on this runner (Windows Server 2025, no SCCM client)
-          & .\Collector\Invoke-UpdateHealthCollector.ps1 -OutputPath $bundles -Days 7 -NoZip
+          & .\Collector\Invoke-UpdateHealthCollector.ps1 -OutputPath $bundles -Days 7 -NoZip -DotNetScanSeconds 90
           $real = Get-ChildItem $bundles -Directory | Where-Object { $_.Name -like "UpdateHealth_$($env:COMPUTERNAME)_*" } | Select-Object -First 1
           if (-not $real -or -not (Test-Path "$($real.FullName)\collection.json")) { throw "Collector did not produce UpdateHealth_$($env:COMPUTERNAME)_<timestamp>\collection.json" }
           Write-Host "Bundle folder name includes hostname: $($real.Name)"
@@ -110,6 +142,23 @@ jobs:
             'Diagnostics.FastStartup.HiberbootEnabled' = 1
             'Diagnostics.BusyProcesses' = @(@{ Name = 'msiexec'; Id = 4242; StartTime = $now; RunningMinutes = 380; CpuSeconds = 2 })
             'Diagnostics.MsiBusy' = $true
+            'DotNet.Installs' = @(
+              @{ Kind = 'Runtime'; Name = 'Microsoft.NETCore.App'; Version = '6.0.36'; Architecture = 'x64'; Path = 'C:\Program Files\dotnet\shared\Microsoft.NETCore.App\6.0.36' },
+              @{ Kind = 'Runtime'; Name = 'Microsoft.NETCore.App'; Version = '7.0.20'; Architecture = 'x64'; Path = 'C:\Program Files\dotnet\shared\Microsoft.NETCore.App\7.0.20' },
+              @{ Kind = 'AspNetCore'; Name = 'Microsoft.AspNetCore.App'; Version = '7.0.20'; Architecture = 'x64'; Path = 'C:\Program Files\dotnet\shared\Microsoft.AspNetCore.App\7.0.20' },
+              @{ Kind = 'Runtime'; Name = 'Microsoft.NETCore.App'; Version = '8.0.10'; Architecture = 'x64'; Path = 'C:\Program Files\dotnet\shared\Microsoft.NETCore.App\8.0.10' },
+              @{ Kind = 'Runtime'; Name = 'Microsoft.NETCore.App'; Version = '8.0.22'; Architecture = 'x64'; Path = 'C:\Program Files\dotnet\shared\Microsoft.NETCore.App\8.0.22' },
+              @{ Kind = 'SDK'; Name = 'SDK'; Version = '8.0.416'; Architecture = 'x64'; Path = 'C:\Program Files\dotnet\sdk\8.0.416' })
+            'DotNetDeps' = @{ Ran = $true; Seconds = 12; Truncated = $false; DirsScanned = 4200; Roots = @('C:\Program Files')
+              Apps = @(
+                @{ Kind = 'App'; App = 'LegacySvc'; Path = 'C:\Program Files\Contoso\LegacySvc.runtimeconfig.json'; Context = 'Service: LegacySvc (Running)'; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '6.0.0' }); RollForward = ''; SelfContained = $false },
+                @{ Kind = 'App'; App = 'ReportApp'; Path = 'C:\Program Files\Contoso\ReportApp.runtimeconfig.json'; Context = ''; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '8.0.0' }); RollForward = ''; SelfContained = $false },
+                @{ Kind = 'App'; App = 'NewDesktopTool'; Path = 'C:\Program Files\Fabrikam\NewDesktopTool.runtimeconfig.json'; Context = ''; Frameworks = @(@{ Name = 'Microsoft.WindowsDesktop.App'; Version = '9.0.0' }); RollForward = ''; SelfContained = $false },
+                @{ Kind = 'SharedFramework'; App = 'Microsoft.AspNetCore.App 7.0.20'; Path = 'x'; Context = 'AspNetCore 7.0.20 (x64)'; Arch = 'x64'; OwnerKind = 'AspNetCore'; OwnerVersion = '7.0.20'; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '7.0.20' }); RollForward = ''; SelfContained = $false },
+                @{ Kind = 'SDK'; App = '.NET SDK 8.0.416'; Path = 'y'; Context = 'SDK 8.0.416 (x64)'; Arch = 'x64'; OwnerKind = 'SDK'; OwnerVersion = '8.0.416'; Frameworks = @(@{ Name = 'Microsoft.NETCore.App'; Version = '8.0.0' }); RollForward = ''; SelfContained = $false })
+              RunningProcesses = @(@{ Name = 'ReportApp'; Pid = 5150; Path = 'C:\Program Files\Contoso\ReportApp.exe'; Root = 'C:\Program Files\dotnet'; Framework = 'Microsoft.NETCore.App'; Version = '8.0.22'; SelfContained = $false })
+              UninstallEntries = @(@{ DisplayName = 'Microsoft .NET Runtime - 7.0.20 (x64)'; DisplayVersion = '56.80.21'; QuietUninstallString = '"C:\ProgramData\Package Cache\{x}\dotnet-runtime-7.0.20-win-x64.exe" /uninstall /quiet'; UninstallString = '' })
+              InstallerDependents = @(); Net35Consumers = @(); DevTools = @(); IisPaths = @() }
             'Probe' = @{ Ran = $true; Started = $now; Finished = $now; Minutes = 5; ScanResult = 'Failed'; ScanTime = $now; ScanMessage = 'Scan failed with error = 0x80244022.'
                          ScanErrorCodes = @('0x80244022'); PolicyActivity = $true; PolicyErrors = @(); CommErrors = @(); StateMessagesSent = $true; DeploymentEvaluated = $true; ErrorCount = 3
                          Actions = @(@{ Name = 'Software Updates Scan Cycle'; Triggered = $true; Time = $now }); Timeline = @(); SoftwareCenterAfter = @(); MissingAfter = 3 }
@@ -150,6 +199,33 @@ jobs:
               $keys = @($a.Diagnosis | ForEach-Object { $_.Key })
               if ($keys[0] -ne 'SCAN') { Write-Host "::error::TROUBLEPC01: expected the failed scan as the most likely reason, got $($keys[0])"; $failed = $true }
               foreach ($k in 'SCAN', 'MW', 'REBOOT', 'BUSY', 'DISK') { if ($keys -notcontains $k) { Write-Host "::error::TROUBLEPC01: diagnosis is missing cause $k (got $($keys -join ', '))"; $failed = $true } }
+              $dn = $a.DotNetDependencies
+              if (-not $dn) { Write-Host '::error::TROUBLEPC01: no DotNetDependencies in analysis.json'; $failed = $true }
+              else {
+                foreach ($i in $dn.Installs) { Write-Host "   .NET $($i.Kind) $($i.Version): removable=$($i.Removable) | $($i.Recommendation) | $($i.Verdict)" }
+                $want = @{ 'Runtime|6.0.36' = $false; 'Runtime|7.0.20' = $true; 'AspNetCore|7.0.20' = $true; 'Runtime|8.0.10' = $true; 'Runtime|8.0.22' = $true; 'SDK|8.0.416' = $true }
+                foreach ($k in $want.Keys) {
+                  $kk = $k.Split('|'); $i = @($dn.Installs | Where-Object { $_.Kind -eq $kk[0] -and $_.Version -eq $kk[1] }) | Select-Object -First 1
+                  if (-not $i) { Write-Host "::error::TROUBLEPC01: no verdict for $k"; $failed = $true }
+                  elseif ([bool]$i.Removable -ne $want[$k]) { Write-Host "::error::TROUBLEPC01: $k removable=$($i.Removable), expected $($want[$k]) ($($i.Verdict))"; $failed = $true }
+                }
+                $r6 = @($dn.Installs | Where-Object { $_.Version -eq '6.0.36' })[0]
+                if ($r6.Verdict -notmatch 'LegacySvc') { Write-Host "::error::TROUBLEPC01: 6.0.36 verdict should name LegacySvc: $($r6.Verdict)"; $failed = $true }
+                $r7 = @($dn.Installs | Where-Object { $_.Kind -eq 'Runtime' -and $_.Version -eq '7.0.20' })[0]
+                if ($r7.HowToRemove -notmatch 'dotnet-runtime-7\.0\.20-win-x64\.exe') { Write-Host "::error::TROUBLEPC01: 7.0.20 uninstall command not matched: $($r7.HowToRemove)"; $failed = $true }
+                $r8 = @($dn.Installs | Where-Object { $_.Version -eq '8.0.22' })[0]
+                if (@($r8.InUse).Count -lt 1) { Write-Host '::error::TROUBLEPC01: 8.0.22 should show ReportApp running'; $failed = $true }
+                if (@($dn.BrokenApps | Where-Object { $_.Name -eq 'NewDesktopTool' }).Count -ne 1) { Write-Host '::error::TROUBLEPC01: NewDesktopTool should be reported as missing its runtime'; $failed = $true }
+                if (-not ($a.Findings | Where-Object { $_.Title -like '*out-of-support .NET install*can be removed*' })) { Write-Host '::error::TROUBLEPC01: missing the removable out-of-support .NET finding'; $failed = $true }
+              }
+            }
+            elseif ($a.ComputerName -eq $env:COMPUTERNAME) {
+              $dn = $a.DotNetDependencies
+              if (-not $dn -or @($dn.Installs).Count -lt 1) { Write-Host "::error::$($a.ComputerName): .NET dependency analysis missing for the real collection"; $failed = $true }
+              else {
+                Write-Host "   .NET deps (real runner): $(@($dn.Installs).Count) installs, $(@($dn.Apps).Count) consumers, $(@($dn.Installs | Where-Object { $_.Removable }).Count) removable, $(@($dn.BrokenApps).Count) broken apps"
+                foreach ($i in $dn.Installs) { Write-Host "     $($i.Kind) $($i.Version) $($i.Arch): $($i.Recommendation) | used by $(@($i.UsedBy).Count)" }
+              }
             }
             $want = $expect[$a.ComputerName]
             $row = @($a.Updates | Where-Object { $_.Component -eq $want }) | Select-Object -First 1

@@ -131,7 +131,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$AnalyzerVersion = '1.1.0'
+$AnalyzerVersion = '1.2.0'
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $Win11Url = 'https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information'
 $Win10Url = 'https://learn.microsoft.com/en-us/windows/release-health/release-information'
@@ -1375,16 +1375,27 @@ function Invoke-AnalyzeDotNet {
         $outdated = ($latest -and (Compare-Ver $version $latest) -lt 0)
         $phase = $(if ($ch.SupportPhase) { $ch.SupportPhase } else { '?' })
         $latestShown = $(if ($latest) { $latest } else { '?' })
+        $vd = $null
+        if ($script:R.DotNetVerdicts) { $vd = $script:R.DotNetVerdicts["$kind|$version|$archLabel"] }
+        $usedBy = $null
+        if ($vd) { $usedBy = @($vd.Dependents | Where-Object { $_.Kind -ne 'SharedFramework' } | ForEach-Object { $_.Name } | Select-Object -Unique) }
         if (Test-ChannelEol $ch) {
             $eolText = $(if ($ch.EolDate) { " on $($ch.EolDate)" } else { '' })
-            Add-UpdateRow $label $version $latestShown "Out of support (.NET $channel ended$eolText)" "Upgrade apps to .NET $ltsText or remove this runtime" 'High'
+            $act = "Upgrade apps to .NET $ltsText or remove this runtime"
+            $fix = "Move the apps that need it to .NET $ltsText, then uninstall it (or deploy the final $channel patch as a stopgap)."
+            if ($vd -and $vd.Removable) { $act = 'Remove: ' + $vd.Verdict.Split('.')[0]; $fix = 'Uninstall it: ' + $vd.HowToRemove }
+            elseif ($vd -and $usedBy.Count) { $act = 'Keep until these are upgraded: ' + (@($usedBy | Select-Object -First 3) -join ', '); $fix = "Upgrade or replace the apps that need it (" + ($usedBy -join ', ') + ") to .NET $ltsText, then uninstall it." }
+            Add-UpdateRow $label $version $latestShown "Out of support (.NET $channel ended$eolText)" $act 'High'
             $extra = $(if ($missedSec -gt 0) { " It is also missing $(Plural $missedSec 'security release') ($cves CVEs) from before end of support." } else { '' })
-            Add-Finding 'High' '.NET' "$(Get-KindLabel $kind) $version is out of support" ".NET $channel reached end of support$eolText and receives no more security fixes.$extra" "Move the apps that need it to .NET $ltsText, then uninstall it (or deploy the final $channel patch as a stopgap)."
+            $deps = $(if ($vd) { $(if ($usedBy.Count) { ' Used by: ' + ($usedBy -join ', ') + '.' } else { ' Nothing found on this machine uses it.' }) } else { '' })
+            Add-Finding 'High' '.NET' "$(Get-KindLabel $kind) $version is out of support" ".NET $channel reached end of support$eolText and receives no more security fixes.$extra$deps" $fix
         }
         elseif ($outdated) {
             $sev = $(if ($missedSec -gt 0) { 'High' } else { 'Medium' })
             $status = $(if ($missedSec -gt 0) { "$(Plural $missedSec 'security release') behind ($cves CVEs)" } else { 'Patch available' })
-            Add-UpdateRow $label $version $latest $status "Update to $latest" $sev
+            $act = "Update to $latest"
+            if ($vd -and $vd.Superseded -and $vd.Removable) { $act = "Remove: newer patch $($vd.Superseded) is installed and its apps use that" }
+            Add-UpdateRow $label $version $latest $status $act $sev
             $extra = $(if ($missedSec -gt 0) { " Missed $(Plural $missedSec 'security release') covering $cves CVEs." } else { '' })
             Add-Finding $sev '.NET' "$(Get-KindLabel $kind) $version should be updated to $latest" ".NET $channel ($phase, $($ch.ReleaseType)) latest is $latest.$extra" "Deploy the $latest $(Get-KindLabel $kind) (SCCM application or Microsoft Update 'Developer Tools, Runtimes and Redistributables' / .NET product category), then remove the old version if the installer doesn't."
         }
@@ -1393,6 +1404,254 @@ function Invoke-AnalyzeDotNet {
         }
     }
 }
+
+#region .NET dependency analysis -------------------------------------------------------------
+
+$FrameworkByKind = @{ Runtime = 'Microsoft.NETCore.App'; AspNetCore = 'Microsoft.AspNetCore.App'; WindowsDesktop = 'Microsoft.WindowsDesktop.App' }
+
+function Resolve-DotNetFramework([string]$Requested, [string]$RollForward, [string[]]$Available) {
+    # Picks the installed framework version an app will run on, following the .NET host's
+    # roll-forward rules (default Minor: same major.minor -> its latest patch; otherwise the lowest
+    # higher minor in the same major -> its latest patch). Returns $null if the app cannot start.
+    $req = ConvertTo-Ver $Requested
+    if ($null -eq $req) { return $null }
+    $policy = $(if ($RollForward) { $RollForward } else { 'Minor' })
+    if ($policy -eq 'Disable') { if (@($Available) -contains $Requested) { return $Requested }; return $null }
+    $reqPreview = Test-Preview $Requested
+    $parsed = @(foreach ($a in @($Available)) {
+            if (-not $a) { continue }
+            if ((Test-Preview $a) -and -not $reqPreview) { continue }
+            if ((Compare-Ver $a $Requested) -lt 0) { continue }
+            $v = ConvertTo-Ver $a
+            if ($v) { [pscustomobject]@{ S = $a; V = $v } }
+        })
+    if ($parsed.Count -eq 0) { return $null }
+    $sameMajor = @($parsed | Where-Object { $_.V.Major -eq $req.Major })
+    $latestOf = { param($list, $minor) $m = @($list | Where-Object { $_.V.Minor -eq $minor } | Sort-Object { $_.V } -Descending); if ($m.Count) { $m[0].S } }
+    switch ($policy) {
+        'LatestPatch' { return (& $latestOf $sameMajor $req.Minor) }
+        'LatestMinor' { if ($sameMajor.Count) { return (@($sameMajor | Sort-Object { $_.V } -Descending))[0].S }; return $null }
+        'LatestMajor' { return (@($parsed | Sort-Object { $_.V } -Descending))[0].S }
+        default {
+            $hit = & $latestOf $sameMajor $req.Minor
+            if ($hit) { return $hit }
+            $minors = @($sameMajor | Where-Object { $_.V.Minor -gt $req.Minor } | ForEach-Object { $_.V.Minor } | Sort-Object)
+            if ($minors.Count) { return (& $latestOf $sameMajor $minors[0]) }
+            if ($policy -eq 'Major') {
+                $majors = @($parsed | Where-Object { $_.V.Major -gt $req.Major } | ForEach-Object { $_.V.Major } | Sort-Object)
+                if ($majors.Count) {
+                    $inMajor = @($parsed | Where-Object { $_.V.Major -eq $majors[0] })
+                    $lowMinor = @($inMajor | ForEach-Object { $_.V.Minor } | Sort-Object)[0]
+                    return (& $latestOf $inMajor $lowMinor)
+                }
+            }
+            return $null
+        }
+    }
+}
+
+function Find-DotNetUninstall($Item, $Entries) {
+    # Matches an installed runtime/SDK to its Programs and Features entry.
+    $ver = [regex]::Escape($Item.Version)
+    $arch = $Item.Arch
+    $pattern = switch ($Item.Kind) {
+        'Runtime' { "\.NET( Core)? Runtime.*$ver|\.NET $ver.*Runtime" }
+        'AspNetCore' { "ASP\.NET Core.*$ver" }
+        'WindowsDesktop' { "Desktop Runtime.*$ver" }
+        'SDK' { "SDK.*$ver" }
+    }
+    $hits = @($Entries | Where-Object { (js $_ 'DisplayName') -match $pattern })
+    if ($Item.Kind -eq 'AspNetCore' -or $Item.Kind -eq 'Runtime') {
+        $hits += @($Entries | Where-Object { (js $_ 'DisplayName') -match "Windows Server Hosting|Hosting Bundle" -and (js $_ 'DisplayName') -match $ver })
+    }
+    $archHit = @($hits | Where-Object { (js $_ 'DisplayName') -match "\($arch\)" })
+    if ($archHit.Count) { return $archHit[0] }
+    if ($hits.Count) { return $hits[0] }
+    return $null
+}
+
+function Invoke-AnalyzeDotNetDependencies {
+    $C = $script:C; $X = $script:Ctx
+    $DD = jdict $C 'DotNetDeps'
+    if (-not $DD) { return }
+    if (-not (jb $DD 'Ran')) { $why = js $DD 'SkippedReason'; if ($why) { Add-Note ".NET dependency scan was not run: $why." }; return }
+
+    $native = $X.Arch
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($i in (ja $C 'DotNet.Installs')) {
+        $kind = js $i 'Kind'
+        if (@('Runtime', 'AspNetCore', 'WindowsDesktop', 'SDK') -notcontains $kind) { continue }
+        $iArch = js $i 'Architecture'
+        if (@('x64', 'x86', 'arm64') -notcontains $iArch) { $iArch = $native }
+        $items.Add([pscustomobject]@{
+                Kind = $kind; Framework = $FrameworkByKind[$kind]; Version = (js $i 'Version'); Arch = $iArch; Path = (js $i 'Path')
+                Dependents = (New-Object System.Collections.Generic.List[object]); Breaks = (New-Object System.Collections.Generic.List[object])
+                MovesTo = (New-Object System.Collections.Generic.List[string]); InUse = (New-Object System.Collections.Generic.List[string])
+                InstalledBy = (New-Object System.Collections.Generic.List[string]); Eol = $false; Superseded = $null
+                Verdict = $null; Removable = $false; Severity = 'Info'; Recommendation = $null; HowToRemove = $null
+            })
+    }
+    if ($items.Count -eq 0) { return }
+
+    # Support status and superseded patches
+    foreach ($it in $items) {
+        $ch = Get-DotNetChannel (Get-Channel $it.Version)
+        if ($ch) { $it.Eol = Test-ChannelEol $ch }
+        if ($it.Kind -ne 'SDK') {
+            $newer = @($items | Where-Object { $_.Kind -eq $it.Kind -and $_.Arch -eq $it.Arch -and (Get-Channel $_.Version) -eq (Get-Channel $it.Version) -and (Compare-Ver $_.Version $it.Version) -gt 0 } |
+                    ForEach-Object { $_.Version })
+            if ($newer.Count) { $it.Superseded = Get-MaxVer $newer }
+        }
+    }
+
+    function Get-Available([string]$Framework, [string]$Arch, [string]$ExcludeVersion) {
+        @($items | Where-Object { $_.Framework -eq $Framework -and $_.Arch -eq $Arch -and $_.Version -ne $ExcludeVersion } | ForEach-Object { $_.Version })
+    }
+
+    # Consumers: apps, shared frameworks, SDKs and running processes
+    $consumers = New-Object System.Collections.Generic.List[object]
+    foreach ($a in (ja $DD 'Apps')) {
+        if (jb $a 'SelfContained') { continue }
+        $arch = js $a 'Arch'; if (-not $arch) { $arch = $native }
+        foreach ($fw in (ja $a 'Frameworks')) {
+            $consumers.Add([pscustomobject]@{
+                    Name = (js $a 'App'); Kind = (js $a 'Kind'); Context = (js $a 'Context'); Path = (js $a 'Path'); Framework = (js $fw 'Name')
+                    Requested = (js $fw 'Version'); RollForward = (js $a 'RollForward'); Arch = $arch; ResolvesTo = $null; Pid = $null
+                    OwnerKind = (js $a 'OwnerKind'); OwnerVersion = (js $a 'OwnerVersion')
+                })
+        }
+    }
+    foreach ($p in (ja $DD 'RunningProcesses')) {
+        if (jb $p 'SelfContained') { continue }
+        $root = [string](js $p 'Root')
+        $arch = $(if ($root -match '\(x86\)') { 'x86' } elseif ($root -match '\\x64$') { 'x64' } else { $native })
+        $consumers.Add([pscustomobject]@{
+                Name = (js $p 'Name'); Kind = 'Process'; Context = 'Running now (PID ' + (js $p 'Pid') + ')'; Path = (js $p 'Path'); Framework = (js $p 'Framework')
+                Requested = (js $p 'Version'); RollForward = 'Disable'; Arch = $arch; ResolvesTo = $null; Pid = (js $p 'Pid'); OwnerKind = $null; OwnerVersion = $null
+            })
+    }
+    foreach ($c in $consumers) {
+        $avail = Get-Available $c.Framework $c.Arch $null
+        $c.ResolvesTo = Resolve-DotNetFramework $c.Requested $c.RollForward $avail
+        if ($c.ResolvesTo) {
+            $it = $items | Where-Object { $_.Framework -eq $c.Framework -and $_.Arch -eq $c.Arch -and $_.Version -eq $c.ResolvesTo } | Select-Object -First 1
+            if ($it) {
+                $it.Dependents.Add($c)
+                if ($c.Kind -eq 'Process') { $it.InUse.Add("$($c.Name) (PID $($c.Pid))") }
+            }
+        }
+    }
+    # Simulate removing each item
+    foreach ($it in $items) {
+        foreach ($c in $it.Dependents) {
+            if ($c.Kind -eq 'Process') { continue }
+            $alt = Resolve-DotNetFramework $c.Requested $c.RollForward (Get-Available $c.Framework $c.Arch $it.Version)
+            if ($alt) { $it.MovesTo.Add("$($c.Name) -> $alt") } else { $it.Breaks.Add($c) }
+        }
+    }
+    # Products whose installer registered a dependency on a .NET runtime (e.g. Visual Studio)
+    foreach ($d in (ja $DD 'InstallerDependents')) {
+        $key = [string](js $d 'ProviderKey') + ' ' + [string](js $d 'DisplayName') + ' ' + [string](js $d 'Version')
+        $names = @(jae $d 'Dependents' | Where-Object { -not (jb $_ 'IsDotNet') -and (js $_ 'Name') } | ForEach-Object { js $_ 'Name' })
+        if ($names.Count -eq 0) { continue }
+        foreach ($it in $items) {
+            if ($key -notmatch [regex]::Escape($it.Version)) { continue }
+            $kindHit = switch ($it.Kind) { 'Runtime' { $key -match 'NetCore|NETCore|Runtime' -and $key -notmatch 'AspNet|Desktop' } 'AspNetCore' { $key -match 'AspNet' } 'WindowsDesktop' { $key -match 'Desktop' } 'SDK' { $key -match 'Sdk|SDK|Toolset' } }
+            if (-not $kindHit) { continue }
+            if ($key -match '(x64|x86|arm64)' -and $Matches[1] -ne $it.Arch) { continue }
+            foreach ($n in $names) { if (-not $it.InstalledBy.Contains($n)) { $it.InstalledBy.Add($n) } }
+        }
+    }
+
+    # Verdicts: SDKs and the frameworks that sit on top of Microsoft.NETCore.App first, then the runtime
+    $uninst = ja $DD 'UninstallEntries'
+    $devTools = @(jae $DD 'DevTools' | ForEach-Object { js $_ 'DisplayName' })
+    foreach ($pass in @('SDK', 'AspNetCore', 'WindowsDesktop', 'Runtime')) {
+        foreach ($it in @($items | Where-Object { $_.Kind -eq $pass })) {
+            $label = (Get-KindLabel $it.Kind) + " $($it.Version) ($($it.Arch))"
+            $appBreaks = @($it.Breaks | Where-Object { $_.Kind -ne 'SharedFramework' -and $_.Kind -ne 'SDK' })
+            $fwBreaks = @($it.Breaks | Where-Object { $_.Kind -eq 'SharedFramework' -or $_.Kind -eq 'SDK' })
+            $fwBlocking = @($fwBreaks | Where-Object {
+                    $o = $_; $owner = $items | Where-Object { $_.Kind -eq $o.OwnerKind -and $_.Version -eq $o.OwnerVersion -and $_.Arch -eq $o.Arch } | Select-Object -First 1
+                    -not $owner -or -not $owner.Removable
+                })
+            $byText = $(if ($it.InstalledBy.Count) { ' Installed as part of: ' + ($it.InstalledBy -join ', ') + ' (remove or update through that product, or it may be reinstalled/break).' } else { '' })
+            $useText = $(if ($it.InUse.Count) { ' In use right now by ' + ($it.InUse -join ', ') + ' (stop it or restart after removing).' } else { '' })
+            if ($it.Kind -eq 'SDK') {
+                $it.Removable = $true
+                if ($it.InstalledBy.Count -or $devTools.Count) {
+                    $it.Verdict = 'Developer tools installed: remove only through Visual Studio / Build Tools if no longer needed'
+                    $it.Recommendation = 'Keep (managed by developer tools)'; $it.Removable = $false
+                }
+                elseif ($it.Eol) { $it.Verdict = 'Safe to remove: out-of-support SDK and no developer tools on this machine'; $it.Recommendation = 'Remove'; $it.Severity = 'High' }
+                else { $it.Verdict = 'Safe to remove unless this machine builds .NET code (SDKs are only needed to compile)'; $it.Recommendation = 'Remove if not a build machine'; $it.Severity = 'Low' }
+            }
+            elseif ($appBreaks.Count -gt 0 -or $fwBlocking.Count -gt 0) {
+                $names = @($appBreaks + $fwBlocking | ForEach-Object { $(if ($_.Context) { "$($_.Name) [$($_.Context)]" } else { $_.Name }) } | Select-Object -Unique)
+                $it.Verdict = 'Do NOT remove: breaks ' + (@($names | Select-Object -First 6) -join ', ') + $(if ($names.Count -gt 6) { " and $($names.Count - 6) more" } else { '' })
+                $it.Recommendation = $(if ($it.Eol) { 'Upgrade those apps, then remove' } else { 'Keep' })
+                $it.Severity = $(if ($it.Eol) { 'High' } else { 'OK' })
+            }
+            elseif ($fwBreaks.Count -gt 0) {
+                $it.Removable = $true
+                $it.Verdict = 'Safe to remove together with ' + (@($fwBreaks | ForEach-Object { $_.Name } | Select-Object -Unique) -join ', ') + ' (nothing else uses them)'
+                $it.Recommendation = 'Remove (together)'; $it.Severity = $(if ($it.Eol) { 'High' } elseif ($it.Superseded) { 'Low' } else { 'Info' })
+            }
+            elseif ($it.Dependents.Count -gt 0 -and $it.MovesTo.Count -gt 0) {
+                $it.Removable = $true
+                $it.Verdict = 'Safe to remove: its apps roll forward to another installed version (' + (@($it.MovesTo | Select-Object -First 4) -join ', ') + ')'
+                $it.Recommendation = $(if ($it.Eol -or $it.Superseded) { 'Remove' } else { 'Optional' }); $it.Severity = $(if ($it.Eol) { 'High' } elseif ($it.Superseded) { 'Low' } else { 'Info' })
+            }
+            else {
+                $it.Removable = $true
+                $it.Verdict = 'Safe to remove: nothing found that uses it'
+                $it.Recommendation = $(if ($it.Eol) { 'Remove' } elseif ($it.Superseded) { 'Remove (superseded by ' + $it.Superseded + ')' } else { 'Optional' })
+                $it.Severity = $(if ($it.Eol) { 'High' } elseif ($it.Superseded) { 'Low' } else { 'Info' })
+            }
+            if ($it.InstalledBy.Count -and $it.Kind -ne 'SDK' -and $it.Removable) { $it.Recommendation = 'Remove via ' + $it.InstalledBy[0] }
+            $it.Verdict += $byText + $useText
+            $e = Find-DotNetUninstall $it $uninst
+            $tool = switch ($it.Kind) { 'Runtime' { '--runtime' } 'AspNetCore' { '--aspnet-runtime' } 'SDK' { '--sdk' } default { '--runtime' } }
+            $cmd = $(if ($e) { $q = js $e 'QuietUninstallString'; if ($q) { $q } else { js $e 'UninstallString' } } else { $null })
+            $it.HowToRemove = $(if ($cmd) { "Programs and Features: '$(js $e 'DisplayName')' - $cmd" } else { "Not listed in Programs and Features (installed by another product or copied)." }) +
+                " Or Microsoft's .NET Uninstall Tool: dotnet-core-uninstall remove $tool $($it.Version) --$($it.Arch) (try 'dotnet-core-uninstall dry-run' first)."
+        }
+    }
+
+    # Findings
+    $broken = @($consumers | Where-Object { -not $_.ResolvesTo -and $_.Kind -ne 'Process' -and $_.Framework })
+    foreach ($b in ($broken | Select-Object -First 10)) {
+        $where = $(if ($b.Context) { " ($($b.Context))" } else { '' })
+        Add-Finding 'High' '.NET' "$($b.Name)$where needs $($b.Framework) $($b.Requested) but no compatible version is installed" ("Roll-forward policy: " + $(if ($b.RollForward) { $b.RollForward } else { 'Minor (default)' }) + "; looked for $($b.Arch) versions. The app will not start (or is already broken). Path: $($b.Path)") "Install the latest $($b.Framework -replace '^Microsoft\.', '') $((Get-Channel $b.Requested)) runtime ($($b.Arch)), or remove the app if it is no longer used."
+    }
+    $eolRemovable = @($items | Where-Object { $_.Eol -and $_.Removable })
+    if ($eolRemovable.Count -gt 0) {
+        Add-Finding 'High' '.NET' ((Plural $eolRemovable.Count 'out-of-support .NET install') + ' can be removed without breaking anything found on this machine') (@($eolRemovable | ForEach-Object { (Get-KindLabel $_.Kind) + " $($_.Version) ($($_.Arch))" }) -join ', ') "Uninstall them (commands are in the '.NET dependencies and removal safety' section). Removing unused out-of-support runtimes clears vulnerability findings without touching any app."
+    }
+    $patchRemovable = @($items | Where-Object { -not $_.Eol -and $_.Superseded -and $_.Removable })
+    if ($patchRemovable.Count -gt 0) {
+        Add-Finding 'Low' '.NET' ((Plural $patchRemovable.Count 'older .NET patch version') + ' can be removed (apps already use the newer patch)') (@($patchRemovable | ForEach-Object { (Get-KindLabel $_.Kind) + " $($_.Version) -> $($_.Superseded)" }) -join ', ') 'Uninstall the older patches; installers for newer patches do not always remove them.'
+    }
+    $sdkLoose = @($items | Where-Object { $_.Kind -eq 'SDK' -and $_.Removable })
+    if ($sdkLoose.Count -gt 0) {
+        Add-Finding 'Low' '.NET' ((Plural $sdkLoose.Count '.NET SDK') + ' installed on a machine with no developer tools') (@($sdkLoose | ForEach-Object { $_.Version }) -join ', ') 'SDKs are only needed to build .NET code. Remove them unless this machine runs builds or dotnet CLI tools.'
+    }
+    $net35 = jb $C 'DotNet.Framework.Net35Installed'
+    $n2 = @(jae $DD 'Net35Consumers')
+    if ($net35 -and $n2.Count -eq 0) {
+        Add-Finding 'Info' '.NET' '.NET Framework 3.5 is enabled, but no app configured for .NET 2.0/3.5 was found' 'Detection only sees apps with an .exe.config that asks for v2.0; old apps without one are not visible.' 'If you are sure nothing needs it: Disable-WindowsOptionalFeature -Online -FeatureName NetFx3 (test on one machine first).'
+    }
+    elseif ($n2.Count -gt 0) {
+        Add-Note ('.NET Framework 3.5 is needed by ' + (Plural $n2.Count 'app') + ' (configured for .NET 2.0/3.5): ' + (@($n2 | Select-Object -First 5) -join ', ') + '.')
+    }
+    if (jb $DD 'Truncated') { Add-Note ('The .NET app search hit its time limit after ' + (js $DD 'DirsScanned') + ' folders; some apps may not have been found. Re-collect with a larger -DotNetScanSeconds.') }
+
+    $script:R.DotNetDeps = [pscustomobject]@{ Items = $items; Consumers = $consumers; Broken = $broken; Scan = $DD }
+    $script:R.DotNetVerdicts = @{}
+    foreach ($it in $items) { $script:R.DotNetVerdicts["$($it.Kind)|$($it.Version)|$($it.Arch)"] = $it }
+}
+
+#endregion
 
 function Invoke-AnalyzeWindowsUpdate {
     $C = $script:C; $X = $script:Ctx
@@ -2087,6 +2346,7 @@ function Invoke-Analysis($Data) {
         Server = $null; ServerName = $null; ServerError = $null; SiteCode = $null; SiteVersion = $null
         Wsus = $null; WsusError = $null; LatestKb = $null; CuPattern = $null; MonthsBehind = 0
         Diagnosis = (New-Object System.Collections.ArrayList)
+        DotNetDeps = $null; DotNetVerdicts = $null
     }
     $name = js $Data 'System.ComputerName'; if (-not $name) { $name = js $Data 'Meta.ComputerName' }
     $script:R.ComputerName = $name
@@ -2106,6 +2366,7 @@ function Invoke-Analysis($Data) {
 
     Invoke-Step 'Collection' { Invoke-AnalyzeMeta }
     Invoke-Step 'Windows' { Invoke-AnalyzeWindows }
+    Invoke-Step '.NET dependencies' { Invoke-AnalyzeDotNetDependencies }
     Invoke-Step '.NET' { Invoke-AnalyzeDotNet }
     Invoke-Step 'Windows Update' { Invoke-AnalyzeWindowsUpdate }
     Invoke-Step 'SCCM client' { Invoke-AnalyzeSccmClient }
@@ -2200,7 +2461,7 @@ function Build-Report($Res) {
     W '</div><div class="chips">'
     foreach ($s in @('Critical', 'High', 'Medium', 'Low', 'Info')) { W ("<div class=`"chip`"><b>$(Get-SevCount $Res $s)</b>$s</div>") }
     W '</div></header><main>'
-    W '<nav><a href="#diagnosis">Diagnosis</a><a href="#probe">Forced check-in</a><a href="#updates">What needs updating</a><a href="#findings">Findings</a><a href="#missing">Missing updates</a><a href="#recent">Recent installs</a><a href="#sc">Software Center</a><a href="#client">SCCM client</a><a href="#server">SCCM server</a><a href="#wu">Windows Update</a><a href="#dotnet">.NET</a><a href="#events">Events</a><a href="#system">System</a><a href="#sources">Data sources</a></nav>'
+    W '<nav><a href="#diagnosis">Diagnosis</a><a href="#probe">Forced check-in</a><a href="#updates">What needs updating</a><a href="#findings">Findings</a><a href="#missing">Missing updates</a><a href="#recent">Recent installs</a><a href="#sc">Software Center</a><a href="#client">SCCM client</a><a href="#server">SCCM server</a><a href="#wu">Windows Update</a><a href="#dotnet">.NET</a><a href="#dotnetdeps">.NET removal</a><a href="#events">Events</a><a href="#system">System</a><a href="#sources">Data sources</a></nav>'
 
     W '<section id="diagnosis"><h2>Most likely reason it isn''t updating</h2>'
     if ($Res.Diagnosis.Count -eq 0) { W '<p class="muted">No diagnosis (not enough data).</p>' }
@@ -2435,6 +2696,40 @@ function Build-Report($Res) {
     Write-Table @('Kind', 'Version', 'Architecture', 'Path') $rows 'No .NET (Core/5+) runtimes or SDKs installed.'
     W '</section>'
 
+    if ($Res.DotNetDeps) {
+        $dd = $Res.DotNetDeps
+        $scan = $dd.Scan
+        W '<section id="dotnetdeps"><h2>.NET dependencies and removal safety</h2>'
+        $appCount = @($dd.Consumers | Where-Object { $_.Kind -eq 'App' } | ForEach-Object { $_.Path } | Select-Object -Unique).Count
+        W ('<p>Searched ' + (Enc (js $scan 'DirsScanned')) + ' folders in ' + (Enc (js $scan 'Seconds')) + ' s' + $(if (jb $scan 'Truncated') { ' <b>(time limit reached; results may be incomplete)</b>' } else { '' }) + ": $appCount framework-dependent app(s), " + @($dd.Consumers | Where-Object { $_.Kind -eq 'Process' }).Count + ' running .NET process(es) using shared runtimes' + $(if ($dd.Broken.Count) { ', <b>' + $dd.Broken.Count + ' app(s) that cannot find their runtime</b>' } else { '' }) + '.</p>')
+        $rows = New-RowList
+        foreach ($it in ($dd.Items | Sort-Object @{ Expression = { @('Runtime', 'AspNetCore', 'WindowsDesktop', 'SDK').IndexOf($_.Kind) } }, @{ Expression = { ConvertTo-Ver $_.Version }; Descending = $true })) {
+            $users = @($it.Dependents | Where-Object { $_.Kind -ne 'Process' } | ForEach-Object { $(if ($_.Context) { "$($_.Name) [$($_.Context)]" } else { $_.Name }) } | Select-Object -Unique)
+            $support = $(if ($it.Eol) { 'Out of support' } elseif ($it.Superseded) { "Supported (newer patch $($it.Superseded) installed)" } else { 'Supported' })
+            $rows.Add(@((Badge $it.Severity), (Enc ((Get-KindLabel $it.Kind) + ' ' + $it.Version)), (Enc $it.Arch), (Enc $support),
+                    ('<span class="small">' + (Enc $(if ($users.Count) { ($users | Select-Object -First 8) -join '; ' } else { '-' })) + '</span>'),
+                    (Enc (@($it.InUse) -join ', ')), ('<b>' + (Enc $it.Recommendation) + '</b><div class="small muted">' + (Enc $it.Verdict) + '</div>'),
+                    ('<span class="small mono">' + (Enc $it.HowToRemove) + '</span>')))
+        }
+        Write-Table @('', 'Installed', 'Arch', 'Support', 'Used by', 'In use now', 'Verdict', 'How to remove') $rows 'No .NET runtimes or SDKs installed.'
+        W '<h3>Apps and the runtime each will use</h3>'
+        $rows = New-RowList
+        foreach ($c in ($dd.Consumers | Where-Object { $_.Kind -ne 'Process' } | Sort-Object @{ Expression = { if ($_.ResolvesTo) { 1 } else { 0 } } }, Name)) {
+            $rows.Add(@((Enc $c.Name), (Enc $c.Kind), (Enc $c.Context), (Enc "$($c.Framework -replace '^Microsoft\.', '') $($c.Requested)"), (Enc $(if ($c.RollForward) { $c.RollForward } else { 'Minor (default)' })),
+                    (Enc $c.Arch), $(if ($c.ResolvesTo) { Enc $c.ResolvesTo } else { (Badge 'High') + ' not installed' }), ('<span class="small mono">' + (Enc $c.Path) + '</span>')))
+        }
+        Write-Table @('App', 'Type', 'Where', 'Requires', 'Roll forward', 'Arch', 'Runs on', 'Path') $rows 'No framework-dependent .NET apps found.'
+        $procRows = New-RowList
+        foreach ($c in ($dd.Consumers | Where-Object { $_.Kind -eq 'Process' })) { $procRows.Add(@((Enc $c.Name), (Enc $c.Pid), (Enc "$($c.Framework -replace '^Microsoft\.', '') $($c.Requested) ($($c.Arch))"), ('<span class="small mono">' + (Enc $c.Path) + '</span>'))) }
+        W "<details><summary>.NET processes running when collected ($($procRows.Count))</summary>"
+        Write-Table @('Process', 'PID', 'Loaded runtime', 'Path') $procRows 'None.'
+        W '</details>'
+        $n2 = @(jae $scan 'Net35Consumers')
+        W ('<p class="small">.NET Framework 3.5: ' + $(if (jb $C 'DotNet.Framework.Net35Installed') { 'enabled' } else { 'not enabled' }) + '; apps configured for .NET 2.0/3.5 found: ' + $n2.Count + $(if ($n2.Count) { ' (' + (Enc ((@($n2 | Select-Object -First 5)) -join '; ')) + ')' } else { '' }) + '.</p>')
+        W ('<p class="small muted">How verdicts are made: each app''s *.runtimeconfig.json says which runtime it needs and its roll-forward policy; the analyzer applies the same rules the .NET host uses to see which installed version it runs on, then re-runs that with each runtime removed. Searched: Program Files, ProgramData, inetpub and IIS site folders, service and scheduled-task folders, per-user Programs and .NET tools' + $(if (@(jae $scan 'Roots').Count) { '' } else { '' }) + '. Apps on network shares, removable drives or other folders are not seen unless collected with -DotNetScanPath or -DotNetScanAllDrives. Self-contained apps carry their own runtime and are not affected.</p>')
+        W '</section>'
+    }
+
     W '<section id="events"><h2>Event log highlights</h2><h3>Most frequent errors</h3>'
     $rows = New-RowList
     foreach ($g in $Res.EventGroups) { $rows.Add(@((Enc $g.Log), (Enc $g.Provider), (Enc $g.Id), (Enc $g.Count), (Enc $g.Last), ('<span class="small">' + (Enc $g.Sample) + '</span>'))) }
@@ -2631,6 +2926,19 @@ function Export-AnalysisJson($Res, [string]$Path) {
         }
     }
     if ($Res.Wsus) { $doc.Wsus = $Res.Wsus }
+    if ($Res.DotNetDeps) {
+        $doc.DotNetDependencies = [ordered]@{
+            Installs = @($Res.DotNetDeps.Items | ForEach-Object {
+                    [ordered]@{ Kind = $_.Kind; Version = $_.Version; Arch = $_.Arch; OutOfSupport = $_.Eol; SupersededBy = $_.Superseded; Removable = $_.Removable
+                        Recommendation = $_.Recommendation; Verdict = $_.Verdict; UsedBy = @($_.Dependents | ForEach-Object { $_.Name } | Select-Object -Unique)
+                        InUse = @($_.InUse); InstalledBy = @($_.InstalledBy); HowToRemove = $_.HowToRemove }
+                })
+            Apps = @($Res.DotNetDeps.Consumers | Where-Object { $_.Kind -ne 'Process' } | ForEach-Object {
+                    [ordered]@{ Name = $_.Name; Kind = $_.Kind; Context = $_.Context; Path = $_.Path; Framework = $_.Framework; Requested = $_.Requested; RollForward = $_.RollForward; Arch = $_.Arch; ResolvesTo = $_.ResolvesTo }
+                })
+            BrokenApps = @($Res.DotNetDeps.Broken | ForEach-Object { [ordered]@{ Name = $_.Name; Framework = $_.Framework; Requested = $_.Requested; Path = $_.Path } })
+        }
+    }
     $json = ConvertTo-Json -InputObject (ConvertTo-Plain $doc) -Depth 12
     [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
@@ -2734,13 +3042,16 @@ function Show-ResultsWindow($Results) {
     $tabNeeds = New-Object System.Windows.Forms.TabPage; $tabNeeds.Text = 'What needs updating'
     $tabWhy = New-Object System.Windows.Forms.TabPage; $tabWhy.Text = 'Why it is not updating'
     $tabNotes = New-Object System.Windows.Forms.TabPage; $tabNotes.Text = 'Notes'
+    $tabNet = New-Object System.Windows.Forms.TabPage; $tabNet.Text = '.NET removal'
+    $netGrid = New-Grid @('Recommendation', 'Installed', 'Arch', 'Support', 'Used by', 'Verdict') @(110, 160, 45, 120, 240, 330) $true
+    $tabNet.Controls.Add($netGrid)
     $needsGrid = New-Grid @('Severity', 'Component', 'Installed', 'Latest', 'Status', 'Action') @(55, 170, 150, 170, 150, 200) $true
     $whyGrid = New-Grid @('Severity', 'Area', 'Finding', 'Details', 'Recommended fix') @(55, 80, 200, 260, 260) $true
     $notesBox = New-Object System.Windows.Forms.TextBox
     $notesBox.Multiline = $true; $notesBox.ReadOnly = $true; $notesBox.ScrollBars = 'Vertical'; $notesBox.Dock = 'Fill'
     $notesBox.BackColor = [System.Drawing.Color]::White
     $tabNeeds.Controls.Add($needsGrid); $tabWhy.Controls.Add($whyGrid); $tabNotes.Controls.Add($notesBox)
-    $tabs.TabPages.AddRange(@($tabDiag, $tabNeeds, $tabWhy, $tabNotes))
+    $tabs.TabPages.AddRange(@($tabDiag, $tabNeeds, $tabWhy, $tabNet, $tabNotes))
     $split.Panel2.Controls.Add($tabs)
 
     $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -2755,7 +3066,7 @@ function Show-ResultsWindow($Results) {
     $btnShowAll.Padding = New-Object System.Windows.Forms.Padding(0, 6, 20, 0)
     $buttons.Controls.AddRange(@($btnClose, $btnFolder, $btnReport, $btnShowAll))
 
-    $ui.Diag = $diagGrid; $ui.Sys = $sysGrid; $ui.Needs = $needsGrid; $ui.Why = $whyGrid; $ui.Notes = $notesBox; $ui.ShowAll = $btnShowAll; $ui.Tabs = $tabs; $ui.NeedsTab = $tabNeeds
+    $ui.Net = $netGrid; $ui.NetTab = $tabNet; $ui.Diag = $diagGrid; $ui.Sys = $sysGrid; $ui.Needs = $needsGrid; $ui.Why = $whyGrid; $ui.Notes = $notesBox; $ui.ShowAll = $btnShowAll; $ui.Tabs = $tabs; $ui.NeedsTab = $tabNeeds
     $script:Ui = $ui
 
     foreach ($res in $Results) {
@@ -2768,7 +3079,7 @@ function Show-ResultsWindow($Results) {
     $fill = {
       try {
         $u = $script:Ui
-        $u.Diag.Rows.Clear(); $u.Needs.Rows.Clear(); $u.Why.Rows.Clear(); $u.Notes.Text = ''
+        $u.Net.Rows.Clear(); $u.Diag.Rows.Clear(); $u.Needs.Rows.Clear(); $u.Why.Rows.Clear(); $u.Notes.Text = ''
         if ($u.Sys.SelectedRows.Count -eq 0) { return }
         $res = $u.Sys.SelectedRows[0].Tag
         if (-not $res) { return }
@@ -2778,6 +3089,17 @@ function Show-ResultsWindow($Results) {
             $n = $u.Diag.Rows.Add([string]$k, $d.Severity, $d.Cause, $d.Evidence, $d.Action)
             $u.Diag.Rows[$n].DefaultCellStyle.BackColor = Get-SevColor $d.Severity
         }
+        if ($res.DotNetDeps) {
+            $removable = 0
+            foreach ($it in ($res.DotNetDeps.Items | Sort-Object { if ($_.Removable) { 0 } else { 1 } }, Kind)) {
+                if ($it.Removable) { $removable++ }
+                $users = @($it.Dependents | Where-Object { $_.Kind -ne 'Process' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+                $n = $u.Net.Rows.Add($it.Recommendation, ((Get-KindLabel $it.Kind) + ' ' + $it.Version), $it.Arch, $(if ($it.Eol) { 'Out of support' } else { 'Supported' }), (($users | Select-Object -First 5) -join ', '), $it.Verdict)
+                $u.Net.Rows[$n].DefaultCellStyle.BackColor = $(if ($it.Removable -and ($it.Eol -or $it.Superseded)) { Get-SevColor 'Low' } elseif (-not $it.Removable) { Get-SevColor 'OK' } else { [System.Drawing.Color]::White })
+            }
+            $u.NetTab.Text = ".NET removal ($removable removable)"
+        }
+        else { $u.NetTab.Text = '.NET removal' }
         $items = @($res.Updates | Sort-Object { Get-SevRank $_.Severity })
         if (-not $u.ShowAll.Checked) { $items = @($items | Where-Object { $_.Severity -ne 'OK' }) }
         foreach ($x in $items) {
