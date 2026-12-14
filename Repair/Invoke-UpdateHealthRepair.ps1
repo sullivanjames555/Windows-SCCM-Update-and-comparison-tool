@@ -201,7 +201,8 @@ function Test-InstallerBusy {
         if ([System.Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [ref]$m)) { $busy.Add('Windows Installer is running an installation (Global\_MSIExecute)'); $m.Dispose() }
     }
     catch { }
-    foreach ($p in @(Get-Process -Name TiWorker, wusa, DismHost -ErrorAction SilentlyContinue)) { $busy.Add("$($p.Name) (PID $($p.Id)) is running") }
+    $names = @{ TiWorker = 'Windows Modules Installer (servicing)'; wusa = 'Windows Update Standalone Installer'; DismHost = 'DISM' }
+    foreach ($p in @(Get-Process -Name TiWorker, wusa, DismHost -ErrorAction SilentlyContinue)) { $busy.Add("$($names[$p.Name]) $($p.Name) (PID $($p.Id)) is running") }
     return $busy
 }
 
@@ -248,7 +249,7 @@ $Plan = @{
 function Invoke-RepairWindowsUpdate {
     $R = 'WindowsUpdate'
     $busy = Test-InstallerBusy
-    if ($busy.Count) { Add-Result $R 'Windows Update reset' 'Skipped' ("an installation is in progress: " + ($busy -join '; ') + '. Try again when it finishes or after a restart.'); return }
+    if ($busy.Count) { Add-Result $R 'Windows Update reset' 'Skipped' ("Windows is busy installing or servicing: " + ($busy -join '; ') + '. Try again when it finishes or after a restart.'); return }
     $ok = $true
     foreach ($s in 'wuauserv', 'bits', 'cryptsvc') { if (-not (Stop-ServiceSafe $s $R)) { $ok = $false } }
     if ($ok) {
@@ -350,7 +351,7 @@ function Invoke-RepairServicing {
         return
     }
     $busy = Test-InstallerBusy
-    if ($busy.Count) { Add-Result $R 'Servicing repair' 'Skipped' ("an installation is in progress: " + ($busy -join '; ')); return }
+    if ($busy.Count) { Add-Result $R 'Servicing repair' 'Skipped' ("Windows is busy installing or servicing: " + ($busy -join '; ')); return }
     $free0 = Get-FreeGB
     Write-Step 'Component store cleanup (a few minutes)...'
     $c = Invoke-Exe "$env:windir\System32\dism.exe" '/Online /Cleanup-Image /StartComponentCleanup /NoRestart' 60

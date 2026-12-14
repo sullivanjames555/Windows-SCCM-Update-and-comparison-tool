@@ -318,6 +318,7 @@ jobs:
           $keys = @($a.Diagnosis | ForEach-Object { $_.Key })
           Write-Host "   TROUBLEPC01 diagnosis with site data: $($keys -join ', ')"
           if ($keys[0] -ne 'SITE') { Write-Host "::error::TROUBLEPC01: expected the SCCM server problem first, got $($keys[0])"; $failed = $true }
+          if ($keys -contains 'COMM') { Write-Host '::error::TROUBLEPC01: server-side MP problem leaked into the device-side COMM cause'; $failed = $true }
           $hostInfra = @($a.Findings | Where-Object { $_.Area -eq 'SCCM servers' })
           foreach ($f in $hostInfra) { Write-Host "   host finding: [$($f.Severity)] $($f.Title)" }
           if (-not @($hostInfra | Where-Object { $_.Title -like '*WSUS*SUP01*' -or $_.Title -like "*can't reach WSUS*" }).Count) { Write-Host '::error::TROUBLEPC01 should get the WSUS-down finding for its SUP'; $failed = $true }
@@ -339,6 +340,10 @@ jobs:
           if ($rc -ne 0) { Write-Host "::error::Repair -WhatIf exit $rc"; $failed = $true }
           if (@(Get-ChildItem "$env:windir\SoftwareDistribution.bak-*" -ErrorAction SilentlyContinue).Count) { Write-Host '::error::-WhatIf changed something'; $failed = $true }
           if (-not ($r | Where-Object { "$_" -like '*Preview*not run (-WhatIf)*' })) { Write-Host '::error::-WhatIf printed no preview'; $failed = $true }
+          # Windows servicing (TiWorker) is often busy on a fresh runner; give it a few minutes so the real reset runs
+          $deadline = (Get-Date).AddMinutes(6)
+          while ((Get-Process TiWorker, DismHost -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 15 }
+          Write-Host "Servicing busy before the reset: $([bool](Get-Process TiWorker, DismHost -ErrorAction SilentlyContinue))"
           $r = & .\Repair\Invoke-UpdateHealthRepair.ps1 -Fix WindowsUpdate, RestartBlockers, SccmClient -Confirm:$false *>&1; $rc = $LASTEXITCODE
           $r | ForEach-Object { Write-Host $_ }
           $res = @(Get-ChildItem "$env:ProgramData\UpdateHealthKit\Repair_*.json" | Sort-Object LastWriteTime -Descending)[0]
@@ -348,7 +353,7 @@ jobs:
             foreach ($st in $rj.Steps) { Write-Host "   $($st.Outcome) | $($st.Repair) | $($st.Step) | $($st.Detail)" }
             if (@($rj.Steps | Where-Object { $_.Outcome -eq 'Failed' }).Count) { Write-Host '::error::Repair steps failed on the runner'; $failed = $true }
             $renamed = @(Get-ChildItem "$env:windir\SoftwareDistribution.bak-*" -ErrorAction SilentlyContinue).Count
-            $skippedBusy = @($rj.Steps | Where-Object { $_.Repair -eq 'WindowsUpdate' -and $_.Outcome -eq 'Skipped' -and $_.Detail -like '*installation is in progress*' }).Count
+            $skippedBusy = @($rj.Steps | Where-Object { $_.Repair -eq 'WindowsUpdate' -and $_.Outcome -eq 'Skipped' -and $_.Detail -like '*busy installing or servicing*' }).Count
             if (-not $renamed -and -not $skippedBusy) { Write-Host '::error::Windows Update reset did not rename SoftwareDistribution'; $failed = $true }
             if ((Get-Service wuauserv).Status -ne 'Running' -and -not $skippedBusy) { Write-Host '::error::wuauserv not running after the reset'; $failed = $true }
             if (-not @($rj.Steps | Where-Object { $_.Repair -eq 'SccmClient' -and $_.Outcome -eq 'Skipped' }).Count) { Write-Host '::error::SCCM client repair should be skipped on a machine without the client'; $failed = $true }

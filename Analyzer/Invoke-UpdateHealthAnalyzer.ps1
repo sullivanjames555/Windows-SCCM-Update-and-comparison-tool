@@ -2842,7 +2842,8 @@ function Invoke-BuildDiagnosis {
     $diag = New-Object System.Collections.ArrayList
     $relevant = @($script:R.Findings | Where-Object { @('Critical', 'High', 'Medium') -contains $_.Severity })
     foreach ($rule in $DiagnosisRules) {
-        $hits = @($relevant | Where-Object { $_.Title -match $rule.Match })
+        # Server-side problems only count toward the SITE cause, not the device-side ones.
+        $hits = @($relevant | Where-Object { $_.Title -match $rule.Match -and ($rule.Key -eq 'SITE' -or $_.Area -ne 'SCCM servers') })
         if ($hits.Count -eq 0) { continue }
         $worst = $hits | Sort-Object { Get-SevRank $_.Severity } | Select-Object -First 1
         [void]$diag.Add([pscustomobject]@{
