@@ -1308,7 +1308,7 @@ function Invoke-SiteHealthAnalysis($Raw) {
         Findings = (New-Object System.Collections.ArrayList); Connections = (ja $Raw 'Connections'); Sites = (ja $Raw 'Sites'); Servers = [ordered]@{}
         Components = (New-Object System.Collections.ArrayList); SiteSystems = (New-Object System.Collections.ArrayList); SupSync = (New-Object System.Collections.ArrayList)
         DpContent = (New-Object System.Collections.ArrayList); StatusMessages = (ja $Raw 'StatusMessages'); LogGroups = (New-Object System.Collections.ArrayList)
-        LogSources = (New-Object System.Collections.ArrayList); Errors = (ja $Raw 'Errors')
+        LogSources = (New-Object System.Collections.ArrayList); QueryErrors = (ja $Raw 'Errors')
     }
     $now = Get-Date
     $addF = {
@@ -3642,7 +3642,13 @@ function Build-InfraReport($Inf) {
     foreach ($l in ($Inf.LogSources | Sort-Object Server, Log)) { $rows.Add(@((Enc $l.Server), (Enc $l.Log), $(if ($l.Error) { '<span class="small muted">' + (Enc $l.Error) + '</span>' } else { '<span class="small mono">' + (Enc $l.Path) + '</span>' }), [string]$l.Errors, [string]$l.Warnings)) }
     W '<h3>Server logs</h3>'
     Write-Table @('Server', 'Log', 'Path / why not read', 'Errors', 'Warnings') $rows 'Server logs were not read (-NoServerLogs, or no site systems listed).'
-    if (@($Inf.Errors).Count) { W '<h3>Queries that failed</h3><ul>'; foreach ($e in $Inf.Errors) { W ('<li class="small">' + (Enc $e) + '</li>') }; W '</ul>' }
+    $queryErrors = New-Object System.Collections.Generic.List[string]
+    foreach ($qe in $Inf.QueryErrors) { $queryErrors.Add([string]$qe) }
+    if ($queryErrors.Count -gt 0) {
+        W '<h3>Queries that failed</h3><ul>'
+        foreach ($qe in $queryErrors) { W ('<li class="small">' + (Enc $qe) + '</li>') }
+        W '</ul>'
+    }
     W '</section></main></body></html>'
     return $script:SB.ToString()
 }
@@ -3652,7 +3658,7 @@ function Export-InfraJson($Inf, [string]$Path) {
         Generated = (Fmt $Inf.Generated); Days = $Inf.Days; AnalyzerVersion = "PowerShell $AnalyzerVersion"
         Findings = @($Inf.Findings); Sites = @($Inf.Sites); Servers = @($Inf.Servers.Values); SupSync = @($Inf.SupSync)
         Components = @($Inf.Components); SiteSystems = @($Inf.SiteSystems); DpContent = @($Inf.DpContent); StatusMessages = @($Inf.StatusMessages)
-        LogErrors = @($Inf.LogGroups); LogSources = @($Inf.LogSources); Connections = @($Inf.Connections); Errors = @($Inf.Errors)
+        LogErrors = @($Inf.LogGroups); LogSources = @($Inf.LogSources); Connections = @($Inf.Connections); Errors = @($Inf.QueryErrors)
     }
     $json = ConvertTo-Json -InputObject (ConvertTo-Plain $doc) -Depth 8
     [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
