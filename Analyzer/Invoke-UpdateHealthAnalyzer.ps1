@@ -1305,10 +1305,10 @@ $StatusMessageNames = @{ '6703' = 'WSUS synchronization failed'; '5436' = 'Manag
 function Invoke-SiteHealthAnalysis($Raw) {
     $I = [pscustomobject]@{
         Generated = (ConvertTo-DateValue (js $Raw 'Generated')); Days = (ji $Raw 'Days')
-        Findings = (New-Object System.Collections.ArrayList); Connections = (ja $Raw 'Connections'); Sites = (ja $Raw 'Sites'); Servers = [ordered]@{}
+        Findings = (New-Object System.Collections.ArrayList); Connections = @(jae $Raw 'Connections'); Sites = @(jae $Raw 'Sites'); Servers = [ordered]@{}
         Components = (New-Object System.Collections.ArrayList); SiteSystems = (New-Object System.Collections.ArrayList); SupSync = (New-Object System.Collections.ArrayList)
-        DpContent = (New-Object System.Collections.ArrayList); StatusMessages = (ja $Raw 'StatusMessages'); LogGroups = (New-Object System.Collections.ArrayList)
-        LogSources = (New-Object System.Collections.ArrayList); QueryErrors = (ja $Raw 'Errors')
+        DpContent = (New-Object System.Collections.ArrayList); StatusMessages = @(jae $Raw 'StatusMessages'); LogGroups = (New-Object System.Collections.ArrayList)
+        LogSources = (New-Object System.Collections.ArrayList); QueryErrors = @(jae $Raw 'Errors')
     }
     $now = Get-Date
     $addF = {
@@ -3656,9 +3656,9 @@ function Build-InfraReport($Inf) {
 function Export-InfraJson($Inf, [string]$Path) {
     $doc = [ordered]@{
         Generated = (Fmt $Inf.Generated); Days = $Inf.Days; AnalyzerVersion = "PowerShell $AnalyzerVersion"
-        Findings = @($Inf.Findings); Sites = @($Inf.Sites); Servers = @($Inf.Servers.Values); SupSync = @($Inf.SupSync)
-        Components = @($Inf.Components); SiteSystems = @($Inf.SiteSystems); DpContent = @($Inf.DpContent); StatusMessages = @($Inf.StatusMessages)
-        LogErrors = @($Inf.LogGroups); LogSources = @($Inf.LogSources); Connections = @($Inf.Connections); Errors = @($Inf.QueryErrors)
+        Findings = $Inf.Findings; Sites = $Inf.Sites; Servers = $Inf.Servers.Values; SupSync = $Inf.SupSync
+        Components = $Inf.Components; SiteSystems = $Inf.SiteSystems; DpContent = $Inf.DpContent; StatusMessages = $Inf.StatusMessages
+        LogErrors = $Inf.LogGroups; LogSources = $Inf.LogSources; Connections = $Inf.Connections; Errors = $Inf.QueryErrors
     }
     $json = ConvertTo-Json -InputObject (ConvertTo-Plain $doc) -Depth 8
     [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
