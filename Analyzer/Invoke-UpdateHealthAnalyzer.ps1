@@ -3911,7 +3911,11 @@ if (($SiteServer -and -not $SkipSiteHealth) -or $SiteHealthTestData) {
         foreach ($f in ($script:Infra.Findings | Where-Object { (Get-SevRank $_.Severity) -le 1 } | Select-Object -First 12)) { Write-Host "    [$($f.Severity)] $($f.Title)" }
         Write-Host "  Report: $infraHtml"
     }
-    catch { Write-Warning "SCCM server checks failed: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"; $script:Infra = $null }
+    catch {
+        Write-Warning "SCCM server checks failed: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+        Write-Host ($_.ScriptStackTrace -replace '(?m)^', '    ') -ForegroundColor DarkGray
+        $script:Infra = $null
+    }
 }
 if ($siteOnly) {
     if ($Open -and $script:Infra) { Start-Process (Join-Path $OutputPath 'SccmInfrastructure.html') }
