@@ -224,7 +224,8 @@ jobs:
               if (-not $dn -or @($dn.Installs).Count -lt 1) { Write-Host "::error::$($a.ComputerName): .NET dependency analysis missing for the real collection"; $failed = $true }
               else {
                 Write-Host "   .NET deps (real runner): $(@($dn.Installs).Count) installs, $(@($dn.Apps).Count) consumers, $(@($dn.Installs | Where-Object { $_.Removable }).Count) removable, $(@($dn.BrokenApps).Count) broken apps"
-                foreach ($i in $dn.Installs) { Write-Host "     $($i.Kind) $($i.Version) $($i.Arch): $($i.Recommendation) | used by $(@($i.UsedBy).Count)" }
+                foreach ($i in $dn.Installs) { Write-Host "     $($i.Kind) $($i.Version) $($i.Arch): $($i.Recommendation) | used by $(@($i.UsedBy).Count)$(if (-not $i.Removable) { ' | ' + $i.Verdict })" }
+                foreach ($b in @($dn.BrokenApps)) { $ap = @($dn.Apps | Where-Object { $_.Path -eq $b.Path })[0]; Write-Host "     Missing runtime: $($b.Name) needs $($b.Framework) $($b.Requested) ($($ap.Arch), rollForward '$($ap.RollForward)') - $($b.Path)" }
               }
             }
             $want = $expect[$a.ComputerName]
