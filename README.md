@@ -321,6 +321,24 @@ Errors are grouped by message, and matched against known server-side failures: W
 
 **How it ties back to a PC:** a server problem shows up in a PC's report and diagnosis only when it affects that PC: its own SUP, its own MP, or a site-wide problem (sync, SQL, replication, policy) in the site it reports to. The diagnosis then says *"A problem on the SCCM servers is affecting this device"*, ahead of the device-side causes, since fixing the server fixes every PC behind it.
 
+## Which servers are missing .NET updates (fleet view from SCCM)
+
+`Tools\Get-DotNetMissingUpdates.ps1` asks SCCM directly. You don't need to run the collector on anything. Run it on your admin PC (where the SCCM console works). It is read-only.
+
+```powershell
+.\Tools\Get-DotNetMissingUpdates.ps1 -SiteServer CM01, CM02            # every server client in both sites
+.\Tools\Get-DotNetMissingUpdates.ps1 -SiteServer CM01 -CollectionId ABC00042 -Show   # one collection, plus a grid window
+```
+
+It finds the current .NET updates in SCCM (.NET Framework cumulative updates and .NET / ASP.NET Core / Desktop runtime updates; not superseded, not expired) and reads each server's compliance for them. It writes three files to `Documents\DotNetMissing` (or `-OutputPath`):
+- **Servers CSV:** one row per server, with status (*Missing updates* / *No data* / *Up to date*), the missing KBs, the age of the oldest missing update, and when the client was last active.
+- **Details CSV:** one row per server and missing update.
+- **HTML report:** the same, plus a "by update" table showing how many servers miss each update and whether it is **deployed** at all.
+
+"Missing" means the server's last scan reported the update as required. "No data" means nothing was reported. Either no .NET update applies, or the client isn't scanning; run the collector and analyzer on those servers to find out why. *NOT DEPLOYED* means the update is in SCCM but in no deployment, so add it to a software update group and deploy it. If .NET updates don't show up at all, tick the .NET products (e.g. ".NET 8.0") under Products in the Software Update Point settings.
+
+Options: `-IncludeWorkstations` (every client, not just servers), `-IncludeSuperseded`, `-Credential`, `-SiteCode`. With a CAS, give the CAS alone or the primaries, not both.
+
 ## Repairing a host (`-Fix`)
 
 The analyzer recommends repairs for each PC from its diagnosis. They are listed under **Suggested repairs** in the report's diagnosis section and in the results window, with the command to run. The repair script runs **on the problem PC**, elevated:

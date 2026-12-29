@@ -376,8 +376,9 @@ jobs:
         shell: powershell
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'UpdateHealthKit'
-          New-Item -ItemType Directory -Path "$stage\Analyzer", "$stage\Collector", "$stage\Repair", "$stage\Build" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$stage\Analyzer", "$stage\Collector", "$stage\Repair", "$stage\Tools", "$stage\Build" -Force | Out-Null
           Copy-Item .\Repair\Invoke-UpdateHealthRepair.ps1 "$stage\Repair\"
+          Copy-Item .\Tools\Get-DotNetMissingUpdates.ps1 "$stage\Tools\"
           Copy-Item .\Analyzer\Invoke-UpdateHealthAnalyzer.ps1 "$stage\Analyzer\"
           Copy-Item .\Collector\Invoke-UpdateHealthCollector.ps1 "$stage\Collector\"
           Copy-Item .\Build\Build-UpdateHealthKit.ps1 "$stage\Build\"

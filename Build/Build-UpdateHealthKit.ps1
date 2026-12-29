@@ -45,6 +45,7 @@ $toSign = @(
     (Join-Path $root 'Collector\Invoke-UpdateHealthCollector.ps1'),
     (Join-Path $root 'Analyzer\Invoke-UpdateHealthAnalyzer.ps1'),
     (Join-Path $root 'Repair\Invoke-UpdateHealthRepair.ps1'),
+    (Join-Path $root 'Tools\Get-DotNetMissingUpdates.ps1'),
     $PSCommandPath
 ) | Where-Object { Test-Path -LiteralPath $_ }
 
